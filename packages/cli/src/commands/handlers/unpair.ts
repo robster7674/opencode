@@ -1,7 +1,7 @@
 import { cancel, confirm, isCancel, log } from "@clack/prompts"
 import { randomBytes } from "node:crypto"
 import { EOL } from "os"
-import { Effect } from "effect"
+import { Effect, FileSystem } from "effect"
 import { Service } from "@opencode/client/effect/service"
 import { Commands } from "../commands"
 import { Runtime } from "../../framework/runtime"
@@ -12,26 +12,33 @@ import { ServiceConfig } from "../../services/service-config"
 export default Runtime.handler(
   Commands.commands.unpair,
   Effect.fn("cli.unpair")(function* (input: Runtime.Input<typeof Commands.commands.unpair>) {
+    const config = yield* ServiceConfig.read()
+    if (config.disabled === true)
+      return yield* Effect.fail(
+        new Error("Unpairing requires the background service; run `opencode service unset disabled` first"),
+      )
     if (!(yield* unpairConsent(input))) return
     const options = yield* ServiceConfig.options()
-    const running = (yield* Service.discover({ file: options.file })) !== undefined
+    // A registered service may still be starting or unhealthy; it holds the old password either way.
+    const registered = yield* (yield* FileSystem.FileSystem).exists(options.file)
     // Write first, so a client that respawns the service while it stops already gets the new password.
-    const password = yield* ServiceConfig.password(randomBytes(32).toString("base64url"))
-    if (!running) {
+    yield* ServiceConfig.password(randomBytes(32).toString("base64url"))
+    if (!registered) {
       process.stdout.write(
-        "Rotated the server password. The background service is not running; paired devices are signed out when it next starts." +
+        "Rotated the server password. The background service is not running; it uses the new password when it starts." +
           EOL,
       )
       return
     }
-    yield* Service.stop({ file: options.file, pty: "handoff" })
+    // No terminal handoff: terminals a revoked device started must not outlive its session.
+    yield* Service.stop(options)
     const endpoint = yield* Service.ensure(options)
-    if (endpoint.auth?.password !== password)
+    if (config.password !== undefined && endpoint.auth?.password === config.password)
       return yield* Effect.fail(
         new Error("The background service restarted with the old password; run `opencode service restart`"),
       )
     process.stdout.write(
-      "Rotated the server password. Every paired browser and device is signed out; run `opencode pair` to connect again." +
+      "Rotated the server password. Every browser and device paired with the background service is signed out; run `opencode pair` to connect again." +
         EOL,
     )
   }),
@@ -39,7 +46,8 @@ export default Runtime.handler(
 
 export const unpairWarning = [
   "This rotates the background service password and restarts the service if it is running.",
-  "Every paired browser and device is signed out, not just one. Local opencode commands pick up the new password.",
+  "Every paired browser and device is signed out, not just one, and the service's persistent terminals are closed.",
+  "Local opencode commands pick up the new password.",
 ].join(EOL)
 
 export interface UnpairPrompt {

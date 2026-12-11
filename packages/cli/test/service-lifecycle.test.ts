@@ -152,6 +152,9 @@ serviceTest(
     await cli(home, "unpair", "--yes")
     expect(await servers(home)).toEqual([])
     expect(await stored()).not.toBe(previous)
+
+    await cli(home, "service", "set", "disabled", "true")
+    await expect(cli(home, "unpair", "--yes")).rejects.toThrow("Unpairing requires the background service")
   },
   120_000,
 )
