@@ -631,6 +631,16 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         ),
       },
     }),
+    Spec.make("unpair", {
+      description: "Sign out every paired browser and device by rotating the server password",
+      params: {
+        yes: Flag.Boolean("yes").pipe(
+          Flag.withAlias("y"),
+          Flag.withDescription("Skip the confirmation (required without an interactive terminal)"),
+          Flag.withDefault(false),
+        ),
+      },
+    }),
     Spec.make("serve", {
       description: "Start the v2 API and web server",
       params: {

@@ -16,7 +16,6 @@ import { isolatedEnv } from "./fixture/environment"
 const entry = path.join(import.meta.dir, "../src/index.ts")
 const serviceTest = process.platform === "win32" ? test.skip : test.concurrent
 
-
 serviceTest(
   "racing restarts during concurrent starts leave one new server",
   async () => {
@@ -117,6 +116,48 @@ serviceTest(
   120_000,
 )
 
+serviceTest(
+  "unpair rotates the password and revokes paired sessions",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const before = await settled(home)
+    const basic = (password: string) => `Basic ${btoa(`opencode:${password}`)}`
+    const pair = await fetch(new URL("/api/pair", before.url), {
+      method: "POST",
+      headers: { authorization: basic(before.password!) },
+    }).then((response) => response.json() as Promise<{ readonly code: string }>)
+    const { token } = await fetch(new URL(`/auth/connect/${pair.code}`, before.url), {
+      headers: { accept: "application/json" },
+    }).then((response) => response.json() as Promise<{ readonly token: string }>)
+    const info = (password: string, url = before.url) =>
+      fetch(new URL("/api/info", url), { headers: { authorization: basic(password) } }).then(
+        (response) => response.status,
+      )
+    expect(await info(token)).toBe(200)
+
+    await cli(home, "unpair", "--yes")
+
+    const after = await settled(home)
+    expect(after.password).not.toBe(before.password)
+    expect(await info(token, after.url)).toBe(401)
+    expect(await info(before.password!, after.url)).toBe(401)
+    expect(await info(after.password!, after.url)).toBe(200)
+    await stopped(home)
+
+    // A stopped service stays stopped; it starts with the new password next time.
+    const config = path.join(home.root, "config", "service-local.json")
+    const stored = async () => ((await Bun.file(config).json()) as { readonly password?: string }).password
+    const previous = await stored()
+    await cli(home, "unpair", "--yes")
+    expect(await servers(home)).toEqual([])
+    expect(await stored()).not.toBe(previous)
+
+    await cli(home, "service", "set", "disabled", "true")
+    await expect(cli(home, "unpair", "--yes")).rejects.toThrow("Unpairing requires the background service")
+  },
+  120_000,
+)
 
 serviceTest(
   "a server that fails to boot reports the failure without respawning",

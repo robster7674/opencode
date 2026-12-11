@@ -15,3 +15,7 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
 
   Also includes upstream PR anomalyco/opencode#55956: `oc://renderer` must match exactly, and loopback origins use an
   anchored pattern. That pattern also accepts port-less, `https` and `[::1]` loopback origins in the default mode.
+
+- **`opencode unpair`** (#2): rotates the background service password and restarts the service, which signs out every
+  paired browser and device (the simple option from upstream anomalyco/opencode#63142). It asks first; `--yes` skips
+  the prompt. Revoking a single device is tracked in #3.
