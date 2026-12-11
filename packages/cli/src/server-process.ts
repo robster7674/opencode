@@ -108,6 +108,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           hostname,
           port,
           cors: options.cors ?? config.cors,
+          strictCors: truthy(process.env.OPENCODE_SERVER_STRICT_CORS),
           password,
           pty: { handoff },
           simulation: truthy(process.env.OPENCODE_SIMULATE),

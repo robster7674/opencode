@@ -15,6 +15,32 @@ test("custom origins extend the defaults without allowing other origins", () => 
   expect(isAllowedCorsOrigin("null", options)).toBe(false)
 })
 
+test("loopback and desktop renderer origin checks", () => {
+  expect(isAllowedCorsOrigin("http://localhost")).toBe(true)
+  expect(isAllowedCorsOrigin("http://127.0.0.1")).toBe(true)
+  expect(isAllowedCorsOrigin("http://[::1]:3000")).toBe(true)
+  expect(isAllowedCorsOrigin("https://localhost:3000")).toBe(true)
+  expect(isAllowedCorsOrigin("oc://renderer")).toBe(true)
+  expect(isAllowedCorsOrigin("oc://renderer.attacker.com")).toBe(false)
+  expect(isAllowedCorsOrigin("http://localhost.evil.com")).toBe(false)
+  expect(isAllowedCorsOrigin("http://127.0.0.1.evil.com")).toBe(false)
+})
+
+test("strict CORS trusts only listed origins and the server's own host", () => {
+  const options = { cors: ["https://example.com"], strictCors: true }
+  expect(isAllowedCorsOrigin("https://example.com", options)).toBe(true)
+  expect(isAllowedCorsOrigin(undefined, options)).toBe(true)
+  expect(isAllowedCorsOrigin("http://localhost:3000", options)).toBe(false)
+  expect(isAllowedCorsOrigin("http://127.0.0.1:3000", options)).toBe(false)
+  expect(isAllowedCorsOrigin("https://app.opencode.ai", options)).toBe(false)
+  expect(isAllowedCorsOrigin("oc://renderer", options)).toBe(false)
+  expect(isAllowedCorsOrigin("tauri://localhost", options)).toBe(false)
+  expect(isAllowedCorsOrigin("http://localhost:3000", { strictCors: true })).toBe(false)
+  expect(isAllowedRequestOrigin("http://localhost:4096", "localhost:4096", { strictCors: true })).toBe(true)
+  expect(isAllowedRequestOrigin("http://localhost:3000", "localhost:4096", { strictCors: true })).toBe(false)
+  expect(isAllowedCorsOrigin("http://localhost:3000", { strictCors: false })).toBe(true)
+})
+
 test("PTY origin checks use the same allowlist and retain same-host access", () => {
   const options = { cors: ["http://192.168.1.10:3001"] }
   expect(isAllowedRequestOrigin("http://192.168.1.10:3001", "192.168.1.10:1029")).toBe(false)

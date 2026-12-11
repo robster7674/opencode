@@ -1,8 +1,10 @@
 import { Context } from "effect"
 
 const opencodeOrigin = /^https:\/\/([a-z0-9-]+\.)*opencode\.ai$/
+const loopbackOrigin = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/
 
-export type CorsOptions = { readonly cors?: ReadonlyArray<string> }
+// `strictCors` drops the built-in loopback, desktop and opencode.ai origins: only the server's own host and `cors` remain.
+export type CorsOptions = { readonly cors?: ReadonlyArray<string>; readonly strictCors?: boolean }
 
 export const CorsConfig = Context.Reference<CorsOptions | undefined>("@opencode/ServerCorsConfig", {
   defaultValue: () => undefined,
@@ -10,9 +12,9 @@ export const CorsConfig = Context.Reference<CorsOptions | undefined>("@opencode/
 
 export function isAllowedCorsOrigin(input: string | undefined, opts?: CorsOptions) {
   if (!input) return true
-  if (input.startsWith("http://localhost:")) return true
-  if (input.startsWith("http://127.0.0.1:")) return true
-  if (input.startsWith("oc://renderer")) return true
+  if (opts?.strictCors === true) return opts.cors?.includes(input) ?? false
+  if (loopbackOrigin.test(input)) return true
+  if (input === "oc://renderer") return true
   if (input === "tauri://localhost" || input === "http://tauri.localhost" || input === "https://tauri.localhost")
     return true
   if (opencodeOrigin.test(input)) return true
