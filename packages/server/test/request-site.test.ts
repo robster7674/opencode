@@ -72,6 +72,20 @@ it.live("rejects API navigations and calls from other sites while other clients 
   }),
 )
 
+test("RequestSite with strict CORS rejects calls from other localhost ports and opencode.ai", () => {
+  const check = (origin: string) =>
+    RequestSite.rejected(
+      {
+        url: "/api/info",
+        headers: { "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", origin, host: "localhost:4096" },
+      } as unknown as HttpServerRequest.HttpServerRequest,
+      { strictCors: true },
+    )
+  expect(check("http://localhost:3000")).toBe(true)
+  expect(check("https://app.opencode.ai")).toBe(true)
+  expect(check("http://localhost:4096")).toBe(false)
+})
+
 test("RequestSite rejects duplicate slashes, case/percent-encoding variants, and traversal into artifact views without throwing", () => {
   const crossSiteNav = {
     "sec-fetch-site": "cross-site",

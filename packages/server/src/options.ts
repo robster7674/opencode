@@ -62,6 +62,8 @@ const HttpListenerOptions = Schema.Struct({
   port: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(65_535))),
   password: Schema.optional(Schema.String),
   cors: Schema.optional(Schema.Array(Schema.String)),
+  // Trust only the server's own host and `cors`, not the built-in loopback, desktop and opencode.ai origins.
+  strictCors: Schema.optional(Schema.Boolean),
 })
 
 export const ServerOptions = Schema.Struct({
@@ -77,4 +79,4 @@ export type ServerOptions = typeof ServerOptions.Type
  * check and the simulation switch. There is no `hostname`, `port` or `password`: nothing binds, and the embedder
  * owns access control.
  */
-export type EmbeddedRoutesOptions = AppOptions & Pick<ServerOptions, "cors" | "simulation">
+export type EmbeddedRoutesOptions = AppOptions & Pick<ServerOptions, "cors" | "strictCors" | "simulation">
