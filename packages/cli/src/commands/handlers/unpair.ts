@@ -13,11 +13,23 @@ export default Runtime.handler(
   Commands.commands.unpair,
   Effect.fn("cli.unpair")(function* (input: Runtime.Input<typeof Commands.commands.unpair>) {
     if (!(yield* unpairConsent(input))) return
-    const config = yield* ServiceConfig.read()
     const options = yield* ServiceConfig.options()
-    yield* Service.stop(options)
-    yield* ServiceConfig.password(randomBytes(32).toString("base64url"))
-    if (config.disabled !== true) yield* Service.ensure(options)
+    const running = (yield* Service.discover({ file: options.file })) !== undefined
+    // Write first, so a client that respawns the service while it stops already gets the new password.
+    const password = yield* ServiceConfig.password(randomBytes(32).toString("base64url"))
+    if (!running) {
+      process.stdout.write(
+        "Rotated the server password. The background service is not running; paired devices are signed out when it next starts." +
+          EOL,
+      )
+      return
+    }
+    yield* Service.stop({ file: options.file, pty: "handoff" })
+    const endpoint = yield* Service.ensure(options)
+    if (endpoint.auth?.password !== password)
+      return yield* Effect.fail(
+        new Error("The background service restarted with the old password; run `opencode service restart`"),
+      )
     process.stdout.write(
       "Rotated the server password. Every paired browser and device is signed out; run `opencode pair` to connect again." +
         EOL,
@@ -26,7 +38,7 @@ export default Runtime.handler(
 )
 
 export const unpairWarning = [
-  "This rotates the background service password and restarts it.",
+  "This rotates the background service password and restarts the service if it is running.",
   "Every paired browser and device is signed out, not just one. Local opencode commands pick up the new password.",
 ].join(EOL)
 

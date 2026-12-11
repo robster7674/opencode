@@ -144,6 +144,14 @@ serviceTest(
     expect(await info(before.password!, after.url)).toBe(401)
     expect(await info(after.password!, after.url)).toBe(200)
     await stopped(home)
+
+    // A stopped service stays stopped; it starts with the new password next time.
+    const config = path.join(home.root, "config", "service-local.json")
+    const stored = async () => ((await Bun.file(config).json()) as { readonly password?: string }).password
+    const previous = await stored()
+    await cli(home, "unpair", "--yes")
+    expect(await servers(home)).toEqual([])
+    expect(await stored()).not.toBe(previous)
   },
   120_000,
 )
