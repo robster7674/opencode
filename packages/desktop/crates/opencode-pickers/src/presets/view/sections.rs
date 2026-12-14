@@ -153,6 +153,7 @@ fn list_section_inner(
                             group = group.child(render_row(PresetRowData {
                                 r,
                                 provider: (!heading.names_provider()).then(|| super::provider_name(pk, r.model)),
+                                usage: None,
                                 number: (slot <= PRESET_SLOTS).then_some(slot),
                                 is_active,
                                 is_cur,
@@ -251,10 +252,13 @@ pub(super) fn list_section<S: PickerHost>(
         active,
         current,
         max_h,
-        &|mut data| {
+        &|data| {
+            // Shrink the row's borrow so the host's meter, which lives as long as `s`, can be attached.
+            let mut data: PresetRowData<'_> = data;
             if !numbers {
                 data.number = None;
             }
+            data.usage = s.provider_meter(data.r.model.provider());
             memo_preset_row::<S>(p, pk, data)
         },
     );

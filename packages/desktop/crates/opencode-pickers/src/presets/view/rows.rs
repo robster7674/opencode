@@ -29,6 +29,8 @@ pub(super) struct PresetRowData<'a> {
     pub(super) r: &'a Row<'a>,
     pub(super) number: Option<usize>,
     pub(super) provider: Option<&'a str>,
+    /// The provider's most restrictive account-wide limit: label, blocked state and percent used.
+    pub(super) usage: Option<(&'a str, bool, f64)>,
     pub(super) is_active: bool,
     pub(super) is_cur: bool,
     pub(super) highlight_q: &'a str,
@@ -71,6 +73,7 @@ fn preset_row_hash(
         &d.r.preset,
         d.number,
         d.provider,
+        d.usage.map(|(label, critical, percent)| (label, critical, percent.to_bits())),
         opencode_ui::style::hover_none(),
         d.is_active,
         d.is_cur,
@@ -109,6 +112,7 @@ struct PresetRowHooks<'a> {
     wire_star: &'a dyn Fn(El, String) -> El,
     wire_grip: &'a dyn Fn(El, usize) -> El,
     wire_row: &'a dyn Fn(El, String) -> El,
+    usage_meter: &'a dyn Fn(&str, (&str, bool, f64)) -> El,
 }
 
 #[inline(never)]
@@ -226,6 +230,7 @@ fn preset_row_inner(
         })
         .child(maker_icon(p, pk, d.r.model))
         .child(name_group)
+        .children(d.usage.map(|value| (hooks.usage_meter)(&d.r.model.name, value)))
         .child(actions);
     if !d.is_active && !matches!(d.drag, Some((_, Placement::Lifted(_)))) {
         line = if d.drag.is_some() {
@@ -331,6 +336,7 @@ pub(super) fn memo_preset_row<S: PickerHost>(p: &Pal, pk: &Pickers, data: Preset
                     wire_star: &wire_star,
                     wire_grip: &wire_grip,
                     wire_row: &wire_row,
+                    usage_meter: &|name, value| crate::dialog::usage_meter::<S>(p, name, value, true),
                 },
             )
         })

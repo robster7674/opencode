@@ -95,7 +95,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         for id in ["opencode:claude-opus-4-1", "opencode:claude-sonnet-4-5"] {
             badges.insert(id.to_owned(), (label.clone(), false, Some(72.0)));
         }
-        s.plugins.set_model_badges("story", 0, badges);
+        s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges { models: badges, ..Default::default() });
     } else {
         s.plugins.clear_model_badges("story", None);
     }

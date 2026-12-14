@@ -118,9 +118,10 @@ function create(deps) {
             }
             state.servedProviders = { server, epoch: state.catalogEpoch, set: servedSet, any: anyServed };
         }
-        if (badges.length > 0 || state.badgesPublished) {
-            state.badgesPublished = badges.length > 0;
-            Models.SetBadges(badges);
+        const meters = require("./accounts.js").meters(I18n, info.accounts || []);
+        if (badges.length > 0 || meters.length > 0 || state.badgesPublished) {
+            state.badgesPublished = badges.length > 0 || meters.length > 0;
+            Models.SetBadges(badges, meters);
         }
         const go = info.go;
         if (go != null || state.goPublished) {
@@ -140,15 +141,14 @@ function create(deps) {
         const sigAtFetch = state.workspaceSig ?? computeWorkspaceSig(Models.List());
         state.syncedKeys[key] = true;
         task.spawn(async () => {
-            // Pass explicit timeout to bypass `get_text_ready`'s 503 retry loop and fail fast on
+            // An explicit timeout bypasses `get_text_ready`'s 503 retry loop and fails fast on
             // declared `503 ServiceUnavailableError` (`packages/app/src/usage/dialog.tsx:93-106`).
-            const path = `/api/experimental/usage/limits?location%5Bdirectory%5D=${Server.EncodeUri(directory)}`;
-            const res = await Server.RequestAsync("GET", path, null, { timeout: TIMEOUT_S });
-            if (gen !== state.invalidationGen || !res.ok) {
+            const result = await require("./accounts.js").readUsage(Server, directory, state.modelPickerOpen, TIMEOUT_S);
+            if (gen !== state.invalidationGen || !result) {
                 return;
             }
             state.resolvedAny = true;
-            const parsed = getLimits().parseInfo(res.json);
+            const parsed = result.info;
             if (parsed != null) {
                 state.workspaceSig = sigAtFetch;
                 state.cache[key] = parsed;

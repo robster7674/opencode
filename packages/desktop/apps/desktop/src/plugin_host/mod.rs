@@ -20,6 +20,7 @@
 
 pub mod aux_windows;
 mod feature;
+mod model_badges;
 pub(crate) mod bridge;
 pub mod native;
 pub(crate) mod runtime;
@@ -156,6 +157,7 @@ impl PanelScale {
 }
 
 /// Model-picker inline annotations (`"{providerId}:{modelId}" -> (label, critical, left_usd)`) from one plugin.
+pub(crate) use model_badges::ModelBadges;
 pub(crate) type ModelBadgeMap = HashMap<String, (String, bool, Option<f64>)>;
 
 /// The window's plugin host (`WindowPluginHost`).
@@ -190,7 +192,7 @@ pub struct PluginHost {
     pub(crate) restarts: runtime::lifecycle::Restarts,
     /// Per-plugin model-picker row annotations (`Models:SetBadges`), keyed by plugin id and tagged
     /// with the VM id that set them so reload/stop drops stale entries.
-    pub(crate) model_badges: BTreeMap<String, (u64, ModelBadgeMap)>,
+    pub(crate) model_badges: BTreeMap<String, (u64, ModelBadges)>,
     /// Per-plugin OpenCode Go usage windows for the model picker header (`Models:SetGoUsage`).
     pub(crate) go_usage: BTreeMap<String, (u64, opencode_pickers::GoUsage)>,
     pub overlay: Overlay,
@@ -306,7 +308,7 @@ impl PluginHost {
     pub fn model_badge(&self, key: &str) -> Option<(String, bool)> {
         let mut fallback: Option<(String, bool)> = None;
         for (_, badges) in self.model_badges.values() {
-            if let Some((label, critical, _)) = badges.get(key) {
+            if let Some((label, critical, _)) = badges.models.get(key) {
                 if *critical {
                     return Some((label.clone(), true));
                 }
@@ -322,7 +324,7 @@ impl PluginHost {
     pub fn model_budget_left(&self, key: &str) -> Option<f64> {
         let mut lowest: Option<f64> = None;
         for (_, badges) in self.model_badges.values() {
-            if let Some((_, _, Some(left))) = badges.get(key) {
+            if let Some((_, _, Some(left))) = badges.models.get(key) {
                 lowest = Some(lowest.map_or(*left, |cur| cur.min(*left)));
             }
         }
@@ -330,7 +332,7 @@ impl PluginHost {
     }
 
     /// Replaces `plugin`'s inline model-picker badges (an empty map clears them).
-    pub fn set_model_badges(&mut self, plugin: &str, vm: u64, badges: ModelBadgeMap) {
+    pub(crate) fn set_model_badges(&mut self, plugin: &str, vm: u64, badges: ModelBadges) {
         if badges.is_empty() {
             self.model_badges.remove(plugin);
         } else {
