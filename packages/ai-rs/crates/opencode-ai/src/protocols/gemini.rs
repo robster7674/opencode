@@ -7,11 +7,11 @@
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use regex::Regex;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -46,38 +46,69 @@ pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_valid
 // Gemini 2.5 rejects a budget under the model's minimum: 512 on Flash-Lite, the highest, and 128 on Pro.
 const MIN_THINKING_BUDGET: i64 = 512;
 
-pub const NATIVE_KEYS: &[&str] = &[
-    "cachedContent",
-    "safetySettings",
-    "serviceTier",
-    "thinkingConfig",
-];
-
-static LEGACY_TOOL_MEDIA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)gemini-2[.-]5(?:[.-]|$)").expect("valid static regex"));
-static GEMINI_MAJOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^gemini(?:-live)?-(\d+)").expect("valid static regex"));
-
-fn routes_legacy_tool_media(model_id: &str) -> bool {
-    LEGACY_TOOL_MEDIA_RE.is_match(model_id)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCallIdMode {
+    Keep,
+    Omit,
 }
 
-fn omits_function_call_ids(model_id: &str) -> bool {
-    GEMINI_MAJOR_RE
-        .captures(model_id)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<u32>().ok())
-        .is_some_and(|major| major < 3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPhase {
+    Reading,
+    Done,
+}
+
+fn routes_legacy_tool_media(model_id: &str) -> bool {
+    let bytes = model_id.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 10 {
+        if bytes[i..i + 8].eq_ignore_ascii_case(b"gemini-2")
+            && matches!(bytes[i + 8], b'.' | b'-')
+            && bytes[i + 9] == b'5'
+            && bytes.get(i + 10).is_none_or(|b| matches!(b, b'.' | b'-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn tool_call_id_mode(model_id: &str) -> ToolCallIdMode {
+    let bytes = model_id.as_bytes();
+    let rest = if bytes.len() >= 12 && bytes[..12].eq_ignore_ascii_case(b"gemini-live-") {
+        &model_id[12..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"gemini-") {
+        &model_id[7..]
+    } else {
+        return ToolCallIdMode::Keep;
+    };
+    let digits_end = rest
+        .as_bytes()
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return ToolCallIdMode::Keep;
+    }
+    match rest[..digits_end].parse::<u32>() {
+        Ok(major) if major < 3 => ToolCallIdMode::Omit,
+        _ => ToolCallIdMode::Keep,
+    }
 }
 
 /// Safety setting shared by Gemini GenerateContent and Google Interactions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetySetting {
+    /// Category.
     pub category: String,
+    /// Threshold.
     pub threshold: String,
 }
 
 impl SafetySetting {
+    /// Create a new `SafetySetting`.
     pub fn new(category: impl Into<String>, threshold: impl Into<String>) -> Self {
         Self {
             category: category.into(),
@@ -89,71 +120,77 @@ impl SafetySetting {
 /// Typed `thinkingConfig` for Gemini GenerateContent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeminiThinkingConfig {
+    /// Thinking budget.
     #[serde(rename = "thinkingBudget", skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<i64>,
+    /// Include thoughts.
     #[serde(rename = "includeThoughts", skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
+    /// Thinking level.
     #[serde(rename = "thinkingLevel", skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
 }
 
 impl GeminiThinkingConfig {
+    /// Set budget.
     pub fn budget(mut self, budget: i64) -> Self {
         self.thinking_budget = Some(budget);
         self
     }
 
+    /// Set include thoughts.
     pub fn include_thoughts(mut self, include: bool) -> Self {
         self.include_thoughts = Some(include);
         self
     }
 
+    /// Set level.
     pub fn level(mut self, level: impl Into<String>) -> Self {
         self.thinking_level = Some(level.into());
         self
     }
 }
 
-/// Typed provider-native options for Gemini GenerateContent; unknown keys pass through into
-/// `generationConfig`.
+/// Typed provider-native options for Gemini GenerateContent. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GeminiOptions {
+    /// Cached content.
     #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
+    /// Safety settings.
     #[serde(rename = "safetySettings", skip_serializing_if = "Option::is_none")]
     pub safety_settings: Option<Vec<SafetySetting>>,
+    /// Service tier.
     #[serde(rename = "serviceTier", skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    pub service_tier: Option<crate::schema::options::ServiceTier>,
+    /// Thinking config.
     #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
     pub thinking_config: Option<GeminiThinkingConfig>,
-    /// Unknown provider-native keys pass through unchanged into `generationConfig`.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl GeminiOptions {
+    /// Set cached content.
     pub fn cached_content(mut self, cached_content: impl Into<String>) -> Self {
         self.cached_content = Some(cached_content.into());
         self
     }
 
+    /// Set safety settings.
     pub fn safety_settings(mut self, settings: impl IntoIterator<Item = SafetySetting>) -> Self {
         self.safety_settings = Some(settings.into_iter().collect());
         self
     }
 
-    pub fn service_tier(mut self, tier: impl Into<String>) -> Self {
+    /// Set Gemini service tier.
+    pub fn service_tier(mut self, tier: impl Into<crate::schema::options::ServiceTier>) -> Self {
         self.service_tier = Some(tier.into());
         self
     }
 
+    /// Set thinking config.
     pub fn thinking_config(mut self, config: GeminiThinkingConfig) -> Self {
         self.thinking_config = Some(config);
-        self
-    }
-
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
         self
     }
 }
@@ -191,14 +228,6 @@ impl LanguageProtocol for GeminiProtocol {
         ))
     }
 
-    fn native_keys(&self) -> &'static [&'static str] {
-        NATIVE_KEYS
-    }
-
-    fn native_field(&self) -> Option<&'static str> {
-        Some("generationConfig")
-    }
-
     fn sanitizer(&self) -> Option<ToolSchemaSanitizer> {
         Some(ToolSchemaSanitizer::Gemini)
     }
@@ -229,15 +258,15 @@ impl LanguageProtocol for GeminiProtocol {
                 sse,
                 state,
                 VecDeque::<StreamEvent>::new(),
-                false,
+                StreamPhase::Reading,
                 include_raw,
             ),
-            |(mut sse, mut state, mut pending, mut finished, include_raw)| async move {
+            |(mut sse, mut state, mut pending, mut phase, include_raw)| async move {
                 loop {
                     if let Some(ev) = pending.pop_front() {
-                        return Some((Ok(ev), (sse, state, pending, finished, include_raw)));
+                        return Some((Ok(ev), (sse, state, pending, phase, include_raw)));
                     }
-                    if finished {
+                    if phase == StreamPhase::Done {
                         return None;
                     }
                     match sse.next().await {
@@ -245,14 +274,14 @@ impl LanguageProtocol for GeminiProtocol {
                             let raw_json: Value = match serde_json::from_str(&frame.data) {
                                 Ok(v) => v,
                                 Err(_) => {
-                                    finished = true;
+                                    phase = StreamPhase::Done;
                                     return Some((
                                         Err(invalid_stream_event(
                                             &state.route,
                                             Some(frame.data),
                                             Some(state.http.clone()),
                                         )),
-                                        (sse, state, pending, finished, include_raw),
+                                        (sse, state, pending, phase, include_raw),
                                     ));
                                 }
                             };
@@ -264,20 +293,20 @@ impl LanguageProtocol for GeminiProtocol {
                             match state.step(&raw_json, &frame.data) {
                                 Ok(events) => pending.extend(events),
                                 Err(err) => {
-                                    finished = true;
+                                    phase = StreamPhase::Done;
                                     return Some((
                                         Err(err),
-                                        (sse, state, pending, finished, include_raw),
+                                        (sse, state, pending, phase, include_raw),
                                     ));
                                 }
                             }
                         }
                         Some(Err(err)) => {
-                            finished = true;
-                            return Some((Err(err), (sse, state, pending, finished, include_raw)));
+                            phase = StreamPhase::Done;
+                            return Some((Err(err), (sse, state, pending, phase, include_raw)));
                         }
                         None => {
-                            finished = true;
+                            phase = StreamPhase::Done;
                             pending.extend(state.finish());
                         }
                     }
@@ -476,7 +505,7 @@ pub(crate) fn execute_gemini_stream(
                     drv.parser.begin_next_request();
                     let mut next_body = drv.compiled.body.clone();
                     next_body.insert("continuationToken".into(), Value::String(tok));
-                    let bytes = serde_json::to_vec(&Value::Object(next_body)).map_err(|err| {
+                    let bytes = serde_json::to_vec(&next_body).map_err(|err| {
                         AiError::invalid_request(format!(
                             "Failed to serialize continuation body: {err}"
                         ))
@@ -503,13 +532,13 @@ pub(crate) fn execute_gemini_stream(
                     return Err(err);
                 }
                 if finish_reason.as_deref() == Some(CONTINUATION) {
-                    return Err(AiError::new(AiErrorReason::InvalidOutput {
-                        message: "Gemini continued the response without a token".into(),
-                        body: None,
-                        http: Some(drv.parser.http.clone()),
-                        code: None,
-                        route: Some(drv.parser.route.clone()),
-                    }));
+                    return Err(AiError::new(
+                        AiErrorReason::InvalidOutput {
+                            route: Some(drv.parser.route.clone()),
+                        },
+                        "Gemini continued the response without a token",
+                    )
+                    .with_http(Some(drv.parser.http.clone())));
                 }
                 Ok(false)
             }
@@ -730,9 +759,9 @@ pub(crate) fn lower_gemini_media(route: &str, asset: &MediaAsset) -> Result<Map<
     )))
 }
 
-fn lower_tool_call(call: &ToolCallPart, omit_ids: bool, signature: Option<&str>) -> Value {
+fn lower_tool_call(call: &ToolCallPart, id_mode: ToolCallIdMode, signature: Option<&str>) -> Value {
     let mut fc = Map::new();
-    if !omit_ids {
+    if id_mode == ToolCallIdMode::Keep {
         fc.insert("id".into(), Value::String(call.id.clone()));
     }
     fc.insert("name".into(), Value::String(call.name.clone()));
@@ -760,7 +789,7 @@ fn has_function_response(turn: &Value) -> bool {
 fn lower_messages(request: &Request) -> Result<Vec<Value>> {
     let mut contents: Vec<Value> = Vec::new();
     let metadata_key = request.model.metadata_key();
-    let omit_ids = omits_function_call_ids(request.model.id());
+    let id_mode = tool_call_id_mode(request.model.id());
     let legacy_tool_media = routes_legacy_tool_media(request.model.id());
     let mut pending_media: Vec<Value> = Vec::new();
 
@@ -856,7 +885,7 @@ fn lower_messages(request: &Request) -> Result<Vec<Value>> {
                             let effective_sig = sig
                                 .or((!has_signed_tool_call)
                                     .then_some(SKIP_THOUGHT_SIGNATURE_VALIDATOR));
-                            parts.push(lower_tool_call(call, omit_ids, effective_sig));
+                            parts.push(lower_tool_call(call, id_mode, effective_sig));
                             if sig.is_some() {
                                 has_signed_tool_call = true;
                             }
@@ -897,7 +926,7 @@ fn lower_messages(request: &Request) -> Result<Vec<Value>> {
                                 }
                             }
                             let mut fr = Map::new();
-                            if !omit_ids {
+                            if id_mode == ToolCallIdMode::Keep {
                                 fr.insert("id".into(), Value::String(part.id.clone()));
                             }
                             fr.insert("name".into(), Value::String(part.name.clone()));
@@ -912,7 +941,7 @@ fn lower_messages(request: &Request) -> Result<Vec<Value>> {
                         }
                         _ => {
                             let mut fr = Map::new();
-                            if !omit_ids {
+                            if id_mode == ToolCallIdMode::Keep {
                                 fr.insert("id".into(), Value::String(part.id.clone()));
                             }
                             fr.insert("name".into(), Value::String(part.name.clone()));
@@ -1134,13 +1163,15 @@ fn signature_metadata(key: &str, signature: Option<&str>) -> Option<NativeMetada
 
 fn invalid_stream_event(route: &str, body: Option<String>, http: Option<HttpContext>) -> AiError {
     let code = reported_code(body.as_deref(), http.as_ref());
-    AiError::new(AiErrorReason::InvalidOutput {
-        message: format!("Invalid {route} stream event"),
-        body,
-        http,
-        code,
-        route: Some(ADAPTER.to_owned()),
-    })
+    AiError::new(
+        AiErrorReason::InvalidOutput {
+            route: Some(ADAPTER.to_owned()),
+        },
+        format!("Invalid {route} stream event"),
+    )
+    .with_body(body)
+    .with_http(http)
+    .with_code(code)
 }
 
 /// Intentionally strict Gemini response `role` decoder (`"user"` | `"model"` only).
@@ -1348,17 +1379,15 @@ impl ParserState {
                 })
                 .unwrap_or("Gemini provider error")
                 .to_owned();
-            return Err(AiError::new(classify_provider_failure(
-                ProviderFailureInput {
-                    message,
-                    status,
-                    raw_body: Some(raw_str.to_owned()),
-                    data: Some(raw.clone()),
-                    http: Some(self.http.clone()),
-                    retry_after_ms: None,
-                    rate_limit: None,
-                },
-            )));
+            return Err(classify_provider_failure(ProviderFailureInput {
+                message,
+                status,
+                raw_body: Some(raw_str.to_owned()),
+                data: Some(raw.clone()),
+                http: Some(self.http.clone()),
+                retry_after_ms: None,
+                rate_limit: None,
+            }));
         }
 
         if let Some(pf) = obj.get("promptFeedback").and_then(Value::as_object) {
@@ -1410,26 +1439,20 @@ impl ParserState {
         {
             let body = Some(raw_str.to_owned());
             let code = reported_code(body.as_deref(), Some(&self.http));
-            let message = format!("Gemini stopped with {r}");
             let reason = if is_recoverable_finish_reason(r) {
                 AiErrorReason::Provider {
-                    message,
-                    body,
-                    http: Some(self.http.clone()),
-                    code,
                     problem: ProviderProblem::IncompleteStream,
-                    retry_after_ms: None,
+                    retry_after: None,
                 }
             } else {
                 AiErrorReason::InvalidOutput {
-                    message,
-                    body,
-                    http: Some(self.http.clone()),
-                    code,
                     route: Some(self.route.clone()),
                 }
             };
-            return Err(AiError::new(reason));
+            return Err(AiError::new(reason, format!("Gemini stopped with {r}"))
+                .with_body(body)
+                .with_http(Some(self.http.clone()))
+                .with_code(code));
         }
 
         let content = match candidate.get("content") {
@@ -1483,7 +1506,7 @@ impl ParserState {
                     signature,
                 } => {
                     events.push(StreamEvent::Media(MediaEvent {
-                        media: MediaAsset::base64(data, mime_type),
+                        media: MediaAsset::from_base64(data, mime_type),
                         native: signature_metadata(&self.metadata_key, signature),
                     }));
                 }

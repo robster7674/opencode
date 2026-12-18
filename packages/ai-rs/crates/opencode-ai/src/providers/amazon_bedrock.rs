@@ -15,8 +15,8 @@ use crate::error::{AiError, AiErrorReason, Result};
 use crate::protocols::anthropic_messages::{self, AnthropicMessagesProtocol, claude_version};
 use crate::protocols::bedrock_converse;
 use crate::protocols::openai_chat;
-use crate::protocols::shared::openai_default_options;
-use crate::provider::{Model, ModelDefinition, Provider};
+use crate::protocols::shared::{openai_default_options, openai_responses_default_options};
+use crate::provider::Provider;
 use crate::schema::events::EventStream;
 use crate::schema::options::{
     ExplicitCacheCapability, HttpOptions, NativeOptions, TimeoutConfig, ToolUpdateKind,
@@ -41,14 +41,6 @@ impl LanguageProtocol for MantleMessagesProtocol {
 
     fn path_for(&self, _request: &Request) -> Cow<'static, str> {
         Cow::Borrowed(anthropic_messages::PATH)
-    }
-
-    fn native_keys(&self) -> &'static [&'static str] {
-        AnthropicMessagesProtocol.native_keys()
-    }
-
-    fn native_field(&self) -> Option<&'static str> {
-        AnthropicMessagesProtocol.native_field()
     }
 
     fn fixed_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -116,17 +108,53 @@ pub use crate::protocols::bedrock_converse::{
     BedrockConverseOptions, BedrockGuardrail, BedrockOutputFormat, BedrockThinking,
 };
 
-/// Start building an Amazon Bedrock [`Provider`] with explicit region, credentials, or auth mode.
-pub fn builder() -> AmazonBedrockBuilder {
-    AmazonBedrockBuilder::default()
+define_provider_handle! {
+    /// Typed Amazon Bedrock provider handle serving Converse (default) and Mantle
+    /// (`responses`, `chat-completions`, `messages`).
+    pub struct AmazonBedrock;
 }
+impl_provider_default_from_env!(AmazonBedrock);
+impl_provider_language!(AmazonBedrock);
+impl_provider_named_api!(
+    AmazonBedrock,
+    converse,
+    crate::api::ApiKind::Language,
+    "converse",
+    "Build an Amazon Bedrock Converse model."
+);
+impl_provider_named_api!(
+    AmazonBedrock,
+    responses,
+    crate::api::ApiKind::Language,
+    "responses",
+    "Build an Amazon Bedrock Mantle Responses model."
+);
+impl_provider_named_api!(
+    AmazonBedrock,
+    chat,
+    crate::api::ApiKind::Language,
+    "chat-completions",
+    "Build an Amazon Bedrock Mantle Chat Completions model."
+);
+impl_provider_named_api!(
+    AmazonBedrock,
+    messages,
+    crate::api::ApiKind::Language,
+    "messages",
+    "Build an Amazon Bedrock Mantle Anthropic Messages model."
+);
 
-/// Build an Amazon Bedrock [`Provider`] using ambient AWS settings (`AWS_REGION`, `AWS_BEARER_TOKEN_BEDROCK`,
-/// or the AWS default credential chain).
-pub fn provider() -> Provider {
-    builder()
-        .build()
-        .expect("default amazon-bedrock provider configuration is valid")
+impl AmazonBedrock {
+    /// Start building an Amazon Bedrock provider with explicit region, credentials, or auth mode.
+    pub fn builder() -> AmazonBedrockBuilder {
+        AmazonBedrockBuilder::default()
+    }
+
+    /// Build an Amazon Bedrock provider using ambient AWS settings (`AWS_REGION`,
+    /// `AWS_BEARER_TOKEN_BEDROCK`, or the AWS default credential chain).
+    pub fn from_env() -> Self {
+        Self::from_provider(Self::builder().assemble())
+    }
 }
 
 /// Hand-written builder for the Amazon Bedrock provider (Converse + Mantle).
@@ -147,7 +175,10 @@ pub struct AmazonBedrockBuilder {
 impl AmazonBedrockBuilder {
     /// Set a Bedrock bearer API key (takes precedence over SigV4 unless `auth_mode(AwsAuthMode::SigV4)`).
     pub fn api_key(mut self, key: impl Into<Secret>) -> Self {
-        self.api_key = Some(key.into());
+        let secret = key.into();
+        if !secret.expose().is_empty() {
+            self.api_key = Some(secret);
+        }
         self
     }
 
@@ -200,29 +231,37 @@ impl AmazonBedrockBuilder {
         self
     }
 
-    /// Merge typed or untyped default native options (such as [`BedrockConverseOptions`]).
-    pub fn native_defaults(mut self, defaults: impl Into<NativeOptions>) -> Self {
-        deep_merge_json(&mut self.native_defaults, defaults.into());
+    /// Set default [`BedrockConverseOptions`] applied to every Converse request on this provider.
+    pub fn converse_options(mut self, options: BedrockConverseOptions) -> Self {
+        deep_merge_json(&mut self.native_defaults, options.into());
         self
     }
 
-    /// Finalize the Amazon Bedrock [`Provider`], validating region and auth mode constraints.
-    pub fn build(self) -> Result<Provider> {
+    /// Finalize the Amazon Bedrock [`AmazonBedrock`] provider, validating region and auth mode constraints.
+    pub fn build(self) -> Result<AmazonBedrock> {
         if self.auth_mode == AwsAuthMode::SigV4 && self.api_key.is_some() {
-            return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-                provider: "amazon-bedrock".into(),
-                message: "Amazon Bedrock SigV4 auth does not accept apiKey".into(),
-            }));
+            return Err(AiError::new(
+                AiErrorReason::ProviderConfiguration {
+                    provider: "amazon-bedrock".into(),
+                },
+                "Amazon Bedrock SigV4 auth does not accept apiKey",
+            ));
         }
         if self.auth_mode == AwsAuthMode::Bearer
             && resolve_bearer_token(self.api_key.as_ref(), None, self.auth_mode).is_none()
         {
-            return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-                provider: "amazon-bedrock".into(),
-                message: "Amazon Bedrock bearer auth requires apiKey".into(),
-            }));
+            return Err(AiError::new(
+                AiErrorReason::ProviderConfiguration {
+                    provider: "amazon-bedrock".into(),
+                },
+                "Amazon Bedrock bearer auth requires apiKey",
+            ));
         }
 
+        Ok(AmazonBedrock::from_provider(self.assemble()))
+    }
+
+    fn assemble(self) -> Provider {
         // Capture region once when the provider is built so endpoint host and SigV4 scope always match.
         let static_creds = match &self.credentials {
             Some(AwsCredentialSource::Static(c)) => Some(c),
@@ -274,6 +313,13 @@ impl AmazonBedrockBuilder {
                 o.metadata_key = Some("bedrock".to_owned());
                 o.default_top_p = top_p;
             }))
+            .api(crate::protocols::open_responses::api().with(|o| {
+                o.base_url = Some(mantle_chat_url.clone());
+                o.auth = Some(mantle_auth.clone());
+                o.metadata_key = Some("mantle".to_owned());
+                o.native_defaults_fn = Some(Arc::new(openai_responses_default_options));
+                o.default_top_p = top_p;
+            }))
             .api(openai_chat::api().with(|o| {
                 o.base_url = Some(mantle_chat_url);
                 o.auth = Some(mantle_auth.clone());
@@ -292,28 +338,6 @@ impl AmazonBedrockBuilder {
             pb = pb.header(k, v);
         }
 
-        pb.build()
-    }
-}
-
-/// Convenience subpath helpers mirroring `providers/amazon-bedrock/mantle/*` in `@opencode/ai`.
-pub mod mantle {
-    use super::*;
-
-    /// Build a Bedrock Mantle Chat Completions [`Model`] from an [`AmazonBedrockBuilder`].
-    pub fn chat_model(builder: AmazonBedrockBuilder, model_id: impl Into<String>) -> Result<Model> {
-        builder
-            .build()?
-            .model_with(model_id, ModelDefinition::api("chat-completions"))
-    }
-
-    /// Build a Bedrock Mantle Anthropic Messages [`Model`] from an [`AmazonBedrockBuilder`].
-    pub fn messages_model(
-        builder: AmazonBedrockBuilder,
-        model_id: impl Into<String>,
-    ) -> Result<Model> {
-        builder
-            .build()?
-            .model_with(model_id, ModelDefinition::api("messages"))
+        pb.build_builtin()
     }
 }

@@ -15,16 +15,28 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = [
   "rustls-ring",
+  "openai",
+  "anthropic",
+  "google",
+  "openai-compatible",
+  "catalog",
+]
+
+# Convenience bundles
+all-providers = [
   "alibaba",
   "amazon-bedrock",
   "anthropic",
   "anthropic-compatible",
   "assemblyai",
   "azure",
+  "baseten",
+  "byteplus",
   "cartesia",
   "cerebras",
   "cloudflare-ai-gateway",
@@ -48,16 +60,33 @@ default = [
   "opencode",
   "openrouter",
   "togetherai",
+  "typesafe-ai",
   "venice",
   "vercel-ai-gateway",
+  "volcengine",
   "xai",
   "zai",
   "zai-coding-plan",
-  "embedding",
+]
+all-media = [
   "decision",
+  "embedding",
+  "image",
   "speech",
   "transcription",
+  "video",
 ]
+full = [
+  "rustls-ring",
+  "catalog",
+  "all-providers",
+  "all-media",
+  "websocket",
+  "experimental",
+]
+
+# Opt-in capabilities
+testing = []
 
 # Transport & TLS
 reqwest-transport = ["dep:reqwest"]
@@ -69,14 +98,17 @@ rustls-ring = [
   "dep:ring",
 ]
 native-tls = ["reqwest-transport", "reqwest/native-tls"]
-websocket = []
+websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:ring"]
+catalog = []
 
 # Modalities
 decision = []
 embedding = []
 experimental = []
+image = []
 speech = []
 transcription = []
+video = []
 
 # Protocols & Providers (parallel PRs add one feature per provider/protocol)
 alibaba = []
@@ -84,8 +116,9 @@ amazon-bedrock = ["dep:ring", "anthropic", "openai-compatible"]
 anthropic = []
 anthropic-compatible = []
 assemblyai = ["transcription"]
-azure = ["anthropic", "openai-compatible"]
+azure = ["anthropic", "openai-compatible", "openai-responses"]
 baseten = ["openai-compatible", "decision"]
+byteplus = ["video"]
 cartesia = ["speech"]
 cerebras = []
 cloudflare-ai-gateway = []
@@ -104,14 +137,16 @@ meta = []
 minimax = []
 mistral = []
 moonshot = []
-openai = []
-openai-compatible = []
-opencode = ["anthropic", "openai-compatible"]
+openai-responses = []
+openai = ["openai-responses"]
+openai-compatible = ["openai-responses"]
+opencode = ["anthropic", "openai-compatible", "openai-responses"]
 openrouter = []
 togetherai = []
 typesafe-ai = ["decision"]
 venice = []
 vercel-ai-gateway = []
+volcengine = ["video"]
 xai = []
 zai = []
 zai-coding-plan = ["zai"]
@@ -131,7 +166,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { workspace = true, optional = true }
 url.workspace = true
 
 [dev-dependencies]
 opencode-ai-replay = { path = "../opencode-ai-replay", default-features = false }
+tear-pbt.workspace = true

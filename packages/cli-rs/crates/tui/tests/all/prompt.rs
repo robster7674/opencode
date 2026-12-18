@@ -362,7 +362,7 @@ fn down_moves_through_a_multiline_prompt_when_history_is_unbound() {
     assert_eq!(textarea.cursor_offset(), "one\ntwo\n".len() as u32);
     assert!(setup.app.app().focused().is_some_and(|widget| widget.id() == textarea.id()));
     setup.app.press("down");
-    setup.wait("the subagent picker", || setup.app.text().contains("No active subagents"));
+    setup.wait("the subagent picker", || setup.app.text().contains("No subagents in this family yet"));
 }
 
 #[test]
@@ -446,6 +446,10 @@ fn shell_mode_runs_the_command_and_its_keys_leave_it() {
     setup.wait_for("Build");
     setup.app.type_text("a!");
     assert_eq!(setup.textarea().text(), "a!");
+    // A `!` at the start of a prompt with text stays in it (#71150).
+    setup.app.press("ctrl+a");
+    setup.app.type_text("!");
+    assert_eq!(setup.textarea().text(), "!a!");
     setup.app.press("ctrl+c");
     assert_eq!(setup.textarea().text(), "");
 

@@ -24,7 +24,6 @@ use crate::schema::options::{NativeOptions, deep_merge_json};
 use crate::transport::ExecutedResponse;
 use crate::transport::sse::{SseOptions, SseStream};
 
-pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const PATH: &str = "/audio/transcriptions";
 
 const RESERVED_FORM_FIELDS: &[&str] = &[
@@ -37,31 +36,30 @@ const RESERVED_FORM_FIELDS: &[&str] = &[
     "stream",
 ];
 
-/// Typed provider-native options for OpenAI Transcription; unknown keys pass through unchanged.
+/// Typed provider-native options for OpenAI Transcription. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpenAiTranscriptionOptions {
+    /// Chunking strategy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunking_strategy: Option<Value>,
+    /// Include.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
+    /// Keywords.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keywords: Option<Vec<String>>,
+    /// Known speaker names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_speaker_names: Option<Vec<String>>,
+    /// Known speaker references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_speaker_references: Option<Vec<String>>,
+    /// Sampling temperature controlling randomness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
-impl OpenAiTranscriptionOptions {
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
-        self
-    }
-}
+impl OpenAiTranscriptionOptions {}
 
 impl From<OpenAiTranscriptionOptions> for NativeOptions {
     fn from(options: OpenAiTranscriptionOptions) -> Self {
@@ -81,11 +79,31 @@ enum LanguageField {
     Languages,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampSupport {
+    None,
+    SegmentOnly,
+    SegmentAndWord,
+}
+
+impl TimestampSupport {
+    fn supports(self, requested: TranscriptionTimestamps) -> bool {
+        matches!(
+            (self, requested),
+            (_, TranscriptionTimestamps::None)
+                | (
+                    Self::SegmentOnly | Self::SegmentAndWord,
+                    TranscriptionTimestamps::Segment,
+                )
+                | (Self::SegmentAndWord, TranscriptionTimestamps::Word)
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ModelCaps {
     stream: bool,
-    segment_timestamps: bool,
-    word_timestamps: bool,
+    timestamps: TimestampSupport,
     diarize: bool,
     language_field: LanguageField,
 }
@@ -94,8 +112,16 @@ fn capabilities(model_id: &str) -> ModelCaps {
     if model_id.starts_with("whisper") {
         return ModelCaps {
             stream: false,
-            segment_timestamps: true,
-            word_timestamps: true,
+            timestamps: TimestampSupport::SegmentAndWord,
+            diarize: false,
+            language_field: LanguageField::Language,
+        };
+    }
+    // OpenCode's jeff-asr answers verbose_json with word and segment times.
+    if model_id == "jeff-asr" {
+        return ModelCaps {
+            stream: true,
+            timestamps: TimestampSupport::SegmentAndWord,
             diarize: false,
             language_field: LanguageField::Language,
         };
@@ -103,8 +129,7 @@ fn capabilities(model_id: &str) -> ModelCaps {
     if model_id.contains("diarize") {
         return ModelCaps {
             stream: true,
-            segment_timestamps: true,
-            word_timestamps: false,
+            timestamps: TimestampSupport::SegmentOnly,
             diarize: true,
             language_field: LanguageField::Language,
         };
@@ -112,16 +137,14 @@ fn capabilities(model_id: &str) -> ModelCaps {
     if model_id.starts_with("gpt-transcribe") {
         return ModelCaps {
             stream: true,
-            segment_timestamps: false,
-            word_timestamps: false,
+            timestamps: TimestampSupport::None,
             diarize: false,
             language_field: LanguageField::Languages,
         };
     }
     ModelCaps {
         stream: true,
-        segment_timestamps: false,
-        word_timestamps: false,
+        timestamps: TimestampSupport::None,
         diarize: false,
         language_field: LanguageField::Language,
     }
@@ -257,7 +280,7 @@ fn parse_sse_frame(route_id: &str, frame: &str) -> Result<OpenAiTxFrame> {
                 retry_after_ms: None,
                 rate_limit: None,
             });
-            Ok(OpenAiTxFrame::Error(AiError::new(reason)))
+            Ok(OpenAiTxFrame::Error(reason))
         }
         _ => Ok(OpenAiTxFrame::Unknown),
     }
@@ -399,18 +422,15 @@ impl TranscriptionProtocol for OpenAiTranscriptionProtocol {
                 format!("{id} does not accept a prompt"),
             ));
         }
-        match request.timestamps {
-            None | Some(TranscriptionTimestamps::None) => {}
-            Some(TranscriptionTimestamps::Segment) if caps.segment_timestamps => {}
-            Some(TranscriptionTimestamps::Word) if caps.word_timestamps => {}
-            Some(ts) => {
-                return Err(AiError::unsupported_for(
-                    "media.timestamps",
-                    provider,
-                    route,
-                    format!("{id} does not return {} timestamps", ts.as_str()),
-                ));
-            }
+        if let Some(ts) = request.timestamps
+            && !caps.timestamps.supports(ts)
+        {
+            return Err(AiError::unsupported_for(
+                "media.timestamps",
+                provider,
+                route,
+                format!("{id} does not return {} timestamps", ts.as_str()),
+            ));
         }
         Ok(())
     }
@@ -446,7 +466,10 @@ impl TranscriptionProtocol for OpenAiTranscriptionProtocol {
         );
 
         let mut fields = Map::new();
-        fields.insert("model".into(), Value::String(request.model.id().to_owned()));
+        fields.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         if let Some(lang) = &request.language {
             match caps.language_field {
                 LanguageField::Language => {
@@ -476,7 +499,7 @@ impl TranscriptionProtocol for OpenAiTranscriptionProtocol {
         }
 
         let mut overlay = request.native.clone();
-        if let Some(http_body) = &request.http.body {
+        if let Some(http_body) = request.http.body_object()? {
             deep_merge_json(&mut overlay, http_body.clone());
         }
         form.append_fields(
@@ -500,113 +523,132 @@ impl TranscriptionProtocol for OpenAiTranscriptionProtocol {
         let route_id = request.model.api().name().to_owned();
         let metadata_key = request.model.metadata_key().to_owned();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TranscriptionEvent>>(32);
-        tokio::spawn(async move {
-            let mut state = OpenAiTxState::Streaming {
-                segments: Vec::new(),
-            };
+        enum InputPhase {
+            Sse(SseStream<crate::transport::TimedBodyStream>),
+            Document(Option<crate::transport::TimedBodyStream>),
+            Finish,
+            Done,
+        }
 
-            if sse_mode {
-                let mut sse = SseStream::new(response.body, SseOptions::default());
-                while let Some(item) = sse.next().await {
-                    let frame = match item {
-                        Ok(ev) => ev.data,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    let decoded = match parse_sse_frame(&route_id, &frame) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    match decoded {
-                        OpenAiTxFrame::Delta(text) if !text.is_empty() => {
-                            if tx
-                                .send(Ok(TranscriptionEvent::TextDelta { text }))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        OpenAiTxFrame::Delta(_) | OpenAiTxFrame::Unknown => {}
-                        OpenAiTxFrame::Segment(segment) => {
-                            match &mut state {
-                                OpenAiTxState::Streaming { segments }
-                                | OpenAiTxState::Completed { segments, .. } => {
-                                    segments.push(segment.clone());
-                                }
-                            }
-                            if tx
-                                .send(Ok(TranscriptionEvent::Segment { segment }))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        OpenAiTxFrame::Done(transcript) => {
-                            let segments = match state {
-                                OpenAiTxState::Streaming { segments }
-                                | OpenAiTxState::Completed { segments, .. } => segments,
-                            };
-                            state = OpenAiTxState::Completed {
+        struct Driver {
+            route_id: String,
+            metadata_key: String,
+            state: Option<OpenAiTxState>,
+            phase: InputPhase,
+        }
+
+        let phase = if sse_mode {
+            InputPhase::Sse(SseStream::new(response.body, SseOptions::default()))
+        } else {
+            InputPhase::Document(Some(response.body))
+        };
+
+        let driver = Driver {
+            route_id,
+            metadata_key,
+            state: Some(OpenAiTxState::Streaming {
+                segments: Vec::new(),
+            }),
+            phase,
+        };
+
+        TranscriptionEventStream::new(futures_util::stream::unfold(driver, |mut drv| async move {
+            loop {
+                match &mut drv.phase {
+                    InputPhase::Done => return None,
+                    InputPhase::Finish => {
+                        drv.phase = InputPhase::Done;
+                        let final_event = match drv.state.take() {
+                            Some(OpenAiTxState::Completed {
                                 segments,
                                 transcript,
-                            };
-                        }
-                        OpenAiTxFrame::Error(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    }
-                }
-            } else {
-                let doc = match read_document(response.body).await {
-                    Ok(d) => d,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                };
-                match serde_json::from_str::<WireTranscript>(&doc) {
-                    Ok(transcript) => {
-                        state = OpenAiTxState::Completed {
-                            segments: Vec::new(),
-                            transcript: Box::new(transcript),
+                            }) => Ok(transcript_to_finish(
+                                *transcript,
+                                segments,
+                                &drv.metadata_key,
+                            )),
+                            _ => Err(AiError::incomplete_stream(
+                                "The provider response ended unexpectedly.",
+                            )),
                         };
+                        return Some((final_event, drv));
                     }
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(AiError::invalid_output(
-                                &route_id,
-                                format!("OpenAI Transcription returned an invalid response: {err}"),
-                                Some(doc),
-                            )))
-                            .await;
-                        return;
+                    InputPhase::Sse(sse) => match sse.next().await {
+                        Some(Ok(ev)) => match parse_sse_frame(&drv.route_id, &ev.data) {
+                            Ok(OpenAiTxFrame::Delta(text)) if !text.is_empty() => {
+                                return Some((Ok(TranscriptionEvent::TextDelta { text }), drv));
+                            }
+                            Ok(OpenAiTxFrame::Delta(_) | OpenAiTxFrame::Unknown) => {}
+                            Ok(OpenAiTxFrame::Segment(segment)) => {
+                                if let Some(
+                                    OpenAiTxState::Streaming { segments }
+                                    | OpenAiTxState::Completed { segments, .. },
+                                ) = drv.state.as_mut()
+                                {
+                                    segments.push(segment.clone());
+                                }
+                                return Some((Ok(TranscriptionEvent::Segment { segment }), drv));
+                            }
+                            Ok(OpenAiTxFrame::Done(transcript)) => {
+                                let segments = match drv.state.take() {
+                                    Some(
+                                        OpenAiTxState::Streaming { segments }
+                                        | OpenAiTxState::Completed { segments, .. },
+                                    ) => segments,
+                                    None => Vec::new(),
+                                };
+                                drv.state = Some(OpenAiTxState::Completed {
+                                    segments,
+                                    transcript,
+                                });
+                            }
+                            Ok(OpenAiTxFrame::Error(err)) | Err(err) => {
+                                drv.phase = InputPhase::Done;
+                                return Some((Err(err), drv));
+                            }
+                        },
+                        Some(Err(err)) => {
+                            drv.phase = InputPhase::Done;
+                            return Some((Err(err), drv));
+                        }
+                        None => drv.phase = InputPhase::Finish,
+                    },
+                    InputPhase::Document(body_slot) => {
+                        let Some(body) = body_slot.take() else {
+                            drv.phase = InputPhase::Finish;
+                            continue;
+                        };
+                        match read_document(body).await {
+                            Ok(doc) => match serde_json::from_str::<WireTranscript>(&doc) {
+                                Ok(transcript) => {
+                                    drv.state = Some(OpenAiTxState::Completed {
+                                        segments: Vec::new(),
+                                        transcript: Box::new(transcript),
+                                    });
+                                    drv.phase = InputPhase::Finish;
+                                }
+                                Err(err) => {
+                                    drv.phase = InputPhase::Done;
+                                    return Some((
+                                        Err(AiError::invalid_output(
+                                            &drv.route_id,
+                                            format!(
+                                                "OpenAI Transcription returned an invalid response: {err}"
+                                            ),
+                                            Some(doc),
+                                        )),
+                                        drv,
+                                    ));
+                                }
+                            },
+                            Err(err) => {
+                                drv.phase = InputPhase::Done;
+                                return Some((Err(err), drv));
+                            }
+                        }
                     }
                 }
             }
-
-            let final_event = match state {
-                OpenAiTxState::Streaming { .. } => Err(AiError::incomplete_stream(
-                    "The provider response ended unexpectedly.",
-                )),
-                OpenAiTxState::Completed {
-                    segments,
-                    transcript,
-                } => Ok(transcript_to_finish(*transcript, segments, &metadata_key)),
-            };
-            let _ = tx.send(final_event).await;
-        });
-
-        TranscriptionEventStream::new(futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
         }))
     }
 }

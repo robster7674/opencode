@@ -3,18 +3,17 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::Api;
 use crate::error::{AiError, Result};
-use crate::media::speech::{SpeechEvent, SpeechEventStream, SpeechProtocol, SpeechRequest};
+use crate::media::speech::{SpeechEventStream, SpeechProtocol, SpeechRequest};
 use crate::media::{MediaBody, MediaMode, SentBodyMeta, query_from_map};
 use crate::protocols::shared::json_number_f64;
 use crate::protocols::speech_common::{
-    AudioOutputDesc, PcmEncoding, finish_audio, header_input_characters, parse_sample_rate, pcm,
+    AudioOutputDesc, PcmEncoding, header_input_characters, parse_sample_rate, pcm,
+    pull_raw_audio_stream,
 };
 use crate::schema::media::MediaInfo;
 use crate::schema::options::{NativeOptions, deep_merge_json};
@@ -23,48 +22,51 @@ use crate::transport::ExecutedResponse;
 pub const DEFAULT_BASE_URL: &str = "https://api.deepgram.com";
 pub const PATH: &str = "/v1/speak";
 
-/// Typed provider-native options for Deepgram Speech; unknown keys pass through as query parameters.
+/// Typed provider-native options for Deepgram Speech. Raw query overrides go through `HttpOptions::query`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeepgramSpeechOptions {
+    /// Encoding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    /// Container.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    /// Sample rate.
     #[serde(rename = "sampleRate", skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
+    /// Bit rate.
     #[serde(rename = "bitRate", skip_serializing_if = "Option::is_none")]
     pub bit_rate: Option<u32>,
+    /// Mip opt out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mip_opt_out: Option<bool>,
+    /// Tag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl DeepgramSpeechOptions {
+    /// Set encoding.
     pub fn encoding(mut self, encoding: impl Into<String>) -> Self {
         self.encoding = Some(encoding.into());
         self
     }
 
+    /// Set container.
     pub fn container(mut self, container: impl Into<String>) -> Self {
         self.container = Some(container.into());
         self
     }
 
+    /// Set sample rate.
     pub fn sample_rate(mut self, rate: u32) -> Self {
         self.sample_rate = Some(rate);
         self
     }
 
+    /// Set bit rate.
     pub fn bit_rate(mut self, rate: u32) -> Self {
         self.bit_rate = Some(rate);
-        self
-    }
-
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
         self
     }
 }
@@ -94,7 +96,11 @@ fn format_defaults(format: &str) -> Option<(&'static str, Option<&'static str>)>
 }
 
 fn resolved_audio_format(request: &SpeechRequest) -> (Option<String>, Option<String>) {
-    let from_fmt = request.format.as_deref().and_then(format_defaults);
+    let from_fmt = request
+        .format
+        .as_ref()
+        .map(|f| f.as_str())
+        .and_then(format_defaults);
     let encoding = request
         .native
         .get("encoding")
@@ -166,7 +172,7 @@ impl SpeechProtocol for DeepgramSpeechProtocol {
                 format!("{} does not return timestamps", self.name()),
             ));
         }
-        if let Some(format) = request.format.as_deref()
+        if let Some(format) = request.format.as_ref().map(|f| f.as_str())
             && format_defaults(format).is_none()
             && request.native.get("encoding").is_none()
         {
@@ -190,7 +196,10 @@ impl SpeechProtocol for DeepgramSpeechProtocol {
                 query_map.insert(k.clone(), v.clone());
             }
         }
-        query_map.insert("model".into(), Value::String(request.model.id().to_owned()));
+        query_map.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         let (encoding, container_opt) = resolved_audio_format(request);
         if let Some(enc) = encoding {
             query_map.insert("encoding".into(), Value::String(enc));
@@ -218,7 +227,7 @@ impl SpeechProtocol for DeepgramSpeechProtocol {
 
         let mut body = Map::new();
         body.insert("text".into(), Value::String(request.text.clone()));
-        if let Some(overlay) = &request.http.body {
+        if let Some(overlay) = request.http.body_object()? {
             deep_merge_json(&mut body, overlay.clone());
         }
 
@@ -245,80 +254,49 @@ impl SpeechProtocol for DeepgramSpeechProtocol {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SpeechEvent>>(32);
-        tokio::spawn(async move {
-            let mut chunks: Vec<Bytes> = Vec::new();
-            let mut body_stream = response.body;
-            while let Some(item) = body_stream.next().await {
-                let chunk = match item {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                };
-                if !chunk.is_empty() {
-                    chunks.push(chunk.clone());
-                    if tx
-                        .send(Ok(SpeechEvent::AudioDelta { chunk }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+        let headerless = encoding.as_deref().and_then(headerless_encoding);
+        let effective_container = container_opt
+            .as_deref()
+            .or_else(|| headerless.map(|_| "wav"));
+
+        let desc = if effective_container == Some("none")
+            && let Some((pcm_enc, default_sr)) = headerless
+        {
+            let sr = parse_sample_rate(content_type.as_deref())
+                .or(native_sample_rate)
+                .unwrap_or(default_sr);
+            pcm(pcm_enc, Some(sr), content_type)
+        } else {
+            let format_label = if effective_container == Some("wav") {
+                "wav".to_owned()
+            } else {
+                encoding.unwrap_or_else(|| "mp3".to_owned())
+            };
+            AudioOutputDesc {
+                media_type: content_type,
+                info: MediaInfo {
+                    format: Some(format_label),
+                    ..MediaInfo::default()
+                },
             }
+        };
 
-            let headerless = encoding.as_deref().and_then(headerless_encoding);
-            let effective_container = container_opt
-                .as_deref()
-                .or_else(|| headerless.map(|_| "wav"));
+        let native = if request_id.is_none() && model_name.is_none() {
+            None
+        } else {
+            let mut inner = Map::new();
+            if let Some(rid) = request_id {
+                inner.insert("requestId".into(), Value::String(rid));
+            }
+            if let Some(mn) = model_name {
+                inner.insert("modelName".into(), Value::String(mn));
+            }
+            let mut map = BTreeMap::new();
+            map.insert(metadata_key, inner);
+            Some(map)
+        };
 
-            let desc = if effective_container == Some("none")
-                && let Some((pcm_enc, default_sr)) = headerless
-            {
-                let sr = parse_sample_rate(content_type.as_deref())
-                    .or(native_sample_rate)
-                    .unwrap_or(default_sr);
-                pcm(pcm_enc, Some(sr), content_type)
-            } else {
-                let format_label = if effective_container == Some("wav") {
-                    "wav".to_owned()
-                } else {
-                    encoding.unwrap_or_else(|| "mp3".to_owned())
-                };
-                AudioOutputDesc {
-                    media_type: content_type,
-                    info: MediaInfo {
-                        format: Some(format_label),
-                        ..MediaInfo::default()
-                    },
-                }
-            };
-
-            let native = if request_id.is_none() && model_name.is_none() {
-                None
-            } else {
-                let mut inner = Map::new();
-                if let Some(rid) = request_id {
-                    inner.insert("requestId".into(), Value::String(rid));
-                }
-                if let Some(mn) = model_name {
-                    inner.insert("modelName".into(), Value::String(mn));
-                }
-                let mut map = BTreeMap::new();
-                map.insert(metadata_key, inner);
-                Some(map)
-            };
-
-            let _ = tx
-                .send(finish_audio(&route_id, chunks, desc, usage, native, None))
-                .await;
-        });
-
-        SpeechEventStream::new(futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        }))
+        pull_raw_audio_stream(response.body, route_id, desc, usage, native)
     }
 }
 

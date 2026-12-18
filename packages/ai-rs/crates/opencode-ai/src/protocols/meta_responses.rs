@@ -10,14 +10,16 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{Api, LanguageProtocol};
 use crate::error::{AiError, Result};
-use crate::protocols::regional_responses::{
-    self, ParserState, ResponsesAdapter, emit_hosted_tool_done, is_common_hosted_item,
+use crate::protocols::open_responses::{
+    self, DialectAdapter, ParserState, ProviderAdapter, emit_hosted_tool_done,
+    is_common_hosted_item,
 };
-use crate::protocols::regional_shared::{
-    detect_media_type, parse_opt_bool, parse_opt_obj, parse_opt_str,
-};
+use crate::protocols::regional_shared::{parse_opt_bool, parse_opt_obj, parse_opt_str};
 use crate::schema::events::{EventStream, StreamEvent};
-use crate::schema::messages::{AssistantContentPart, AssistantMessage, Message, ToolResultPart};
+use crate::schema::media::{MediaKind, detect_media_type};
+use crate::schema::messages::{
+    AssistantContentPart, AssistantMessage, MediaPart, Message, ToolResultPart,
+};
 use crate::schema::request::Request;
 use crate::schema::tools::{ToolDefinition, ToolResultContentPart, ToolResultValue};
 use crate::transport::ExecutedResponse;
@@ -131,7 +133,7 @@ fn is_image_item(item: &Map<String, Value>) -> bool {
 
 struct MetaResponsesAdapter;
 
-impl ResponsesAdapter for MetaResponsesAdapter {
+impl ProviderAdapter for MetaResponsesAdapter {
     fn id(&self) -> &'static str {
         ADAPTER
     }
@@ -140,19 +142,35 @@ impl ResponsesAdapter for MetaResponsesAdapter {
         NAME
     }
 
+    fn lower_media(&self, part: &MediaPart, _request: &Request) -> Option<Value> {
+        if part.media.kind() != MediaKind::Audio {
+            return None;
+        }
+        let url = part.media.inline_data_url()?;
+        Some(json!({ "type": "input_audio", "audio_url": url }))
+    }
+
+    fn restore_hosted_tool_item(&self, item: &Value) -> Option<Value> {
+        let obj = item.as_object()?;
+        (is_common_hosted_item(obj) || is_image_item(obj)).then(|| item.clone())
+    }
+}
+
+impl DialectAdapter for MetaResponsesAdapter {
     fn lower_native_tool(&self, tool: &ToolDefinition) -> Option<Result<Value>> {
         let native = tool.native.as_ref()?;
         Some(MetaHostedTool::parse(native, &tool.name).map(MetaHostedTool::into_value))
     }
 
-    fn is_hosted_replay_item(&self, item: &Map<String, Value>) -> bool {
-        is_common_hosted_item(item) || is_image_item(item)
+    fn has_stream_hooks(&self) -> bool {
+        true
     }
 
     fn intercept_event(
         &self,
         state: &mut ParserState,
         event: &mut Map<String, Value>,
+        raw_str: &str,
     ) -> Result<Option<Vec<StreamEvent>>> {
         let ev_type = event
             .get("type")
@@ -207,16 +225,15 @@ impl ResponsesAdapter for MetaResponsesAdapter {
                 );
                 synth.insert("output_index".into(), Value::Number((index as u64).into()));
                 synth.insert("item".into(), Value::Object(item_obj.clone()));
-                let normalized = state.normalize(synth);
-                let Some(norm_item) = normalized.get("item").and_then(Value::as_object) else {
+                state.normalize_event(&mut synth);
+                let Some(norm_item) = synth.get("item").and_then(Value::as_object) else {
                     continue;
                 };
                 let Some(norm_id) = norm_item.get("id").and_then(Value::as_str) else {
                     continue;
                 };
                 let slot_completed = state
-                    .output_items
-                    .get(&index)
+                    .output_item_id(index)
                     .is_some_and(|slot_id| state.completed_items.contains(slot_id));
                 if state.completed_items.contains(norm_id) || slot_completed {
                     continue;
@@ -224,15 +241,14 @@ impl ResponsesAdapter for MetaResponsesAdapter {
                 let item_events = if let Some(hosted) = handle_hosted_done(state, norm_item)? {
                     hosted
                 } else {
-                    let evs = state.on_output_item_done(norm_item)?;
-                    attach_annotations(state, &normalized, evs)?
+                    let evs = state.handle_output_item_done(norm_item, norm_id)?;
+                    attach_annotations(state, &synth, evs)?
                 };
                 recovered.extend(item_events);
                 state.completed_items.insert(norm_id.to_owned());
             }
 
-            let raw_str = serde_json::to_string(event).unwrap_or_default();
-            recovered.extend(state.step_default(event, &raw_str)?);
+            recovered.extend(state.step_default(event, raw_str)?);
             return Ok(Some(recovered));
         }
 
@@ -278,7 +294,7 @@ fn handle_hosted_done(
                     item,
                     "image_generation",
                     json!({}),
-                    Some(ToolResultValue::Error { value: err.clone() }),
+                    Some(ToolResultValue::error_from_value(err.clone())),
                 )));
             }
             let result_b64 = item
@@ -371,7 +387,7 @@ fn attach_annotations(
             StreamEvent::TextEnd(mut te) => {
                 let mut native = te.native.unwrap_or_default();
                 native
-                    .entry(state.metadata_key.clone())
+                    .entry(state.metadata_key().to_owned())
                     .or_default()
                     .insert("annotations".into(), Value::Array(annotations.clone()));
                 te.native = Some(native);
@@ -394,11 +410,11 @@ impl LanguageProtocol for MetaResponsesProtocol {
     }
 
     fn path(&self) -> &'static str {
-        regional_responses::PATH
+        open_responses::PATH
     }
 
-    fn native_keys(&self) -> &'static [&'static str] {
-        regional_responses::NATIVE_KEYS
+    fn supports_effort_updates(&self, request: &Request) -> bool {
+        open_responses::OpenResponsesProtocol.supports_effort_updates(request)
     }
 
     fn encode_request(&self, request: &Request) -> Result<Map<String, Value>> {
@@ -442,65 +458,17 @@ impl LanguageProtocol for MetaResponsesProtocol {
                             other => other.clone(),
                         })
                         .collect();
-                    Message::Assistant(AssistantMessage { content })
+                    Message::Assistant(AssistantMessage::new(content))
                 }
                 other => other.clone(),
             })
             .collect();
 
-        let mut body =
-            regional_responses::encode_request_with_adapter(&rewritten, &MetaResponsesAdapter)?;
-
-        // Meta cannot see video nested in tool results; attach it after the complete result batch.
-        if let Some(Value::Array(items)) = body.remove("input") {
-            let mut next_input: Vec<Value> = Vec::with_capacity(items.len());
-            let mut videos: Vec<Value> = Vec::new();
-            let flush_videos = |videos: &mut Vec<Value>, next_input: &mut Vec<Value>| {
-                if !videos.is_empty() {
-                    next_input.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": std::mem::take(videos),
-                    }));
-                }
-            };
-            for mut item in items {
-                let is_output = matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call_output" | "custom_tool_call_output")
-                );
-                if !is_output {
-                    flush_videos(&mut videos, &mut next_input);
-                    next_input.push(item);
-                    continue;
-                }
-                if let Some(obj) = item.as_object_mut()
-                    && obj.get("output").is_some_and(Value::is_array)
-                    && let Some(Value::Array(arr)) = obj.remove("output")
-                {
-                    let original_len = arr.len();
-                    let (vids, kept): (Vec<Value>, Vec<Value>) = arr.into_iter().partition(|p| {
-                        p.get("type").and_then(Value::as_str) == Some("input_video")
-                    });
-                    videos.extend(vids);
-                    let next_output = if kept.is_empty() && original_len > 0 {
-                        Value::String("Video attached in the following user message.".into())
-                    } else {
-                        Value::Array(kept)
-                    };
-                    obj.insert("output".into(), next_output);
-                }
-                next_input.push(item);
-            }
-            flush_videos(&mut videos, &mut next_input);
-            body.insert("input".into(), Value::Array(next_input));
-        }
-
-        Ok(body)
+        open_responses::encode_request_with_dialect(&rewritten, &MetaResponsesAdapter)
     }
 
     fn decode_stream(&self, request: &Request, response: ExecutedResponse) -> EventStream {
-        regional_responses::decode_stream_with_adapter(
+        open_responses::decode_stream_with_dialect(
             request,
             response,
             Arc::new(MetaResponsesAdapter),

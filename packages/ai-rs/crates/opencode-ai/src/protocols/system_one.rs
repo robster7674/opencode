@@ -24,7 +24,6 @@ use crate::schema::options::MediaInput;
 
 const ID: &str = "system-one";
 const NAME: &str = "System One";
-pub const DEFAULT_BASE_URL: &str = "https://api.typesafe.ai/v1";
 pub const PATH: &str = "/systemone";
 
 /// Media placement mode for System One hosts (`state.messages` is Baseten's own placement).
@@ -77,7 +76,10 @@ impl DecisionProtocol for BasetenSystemOneProtocol {
 
     fn encode_request(&self, request: &DecisionRequest) -> Result<Map<String, Value>> {
         let mut body = encode_body(request, SystemOneMediaInput::StateMessages)?;
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         Ok(body)
     }
 
@@ -145,7 +147,10 @@ impl DecisionProtocol for SystemOneProtocol {
 
     fn encode_request(&self, request: &DecisionRequest) -> Result<Map<String, Value>> {
         let mut body = encode_body(request, SystemOneMediaInput::Assets)?;
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         Ok(body)
     }
 
@@ -176,7 +181,7 @@ pub(crate) fn encode_body(
         .unwrap_or(fallback);
     let placed = place_media(request, media_input)?;
 
-    let mut out = merge_json_records(&request.native, request.http.body.as_ref());
+    let mut out = merge_json_records(&request.native, request.http.body_object()?);
     for (k, v) in placed {
         out.insert(k, v);
     }
@@ -269,12 +274,14 @@ fn place_media(
 ) -> Result<Map<String, Value>> {
     let parts = &request.input;
     let unsupported = |asset: &MediaAsset, accepted: &str| {
-        AiError::new(AiErrorReason::Unsupported {
-            message: format!("{NAME} takes {accepted} here; got {}", asset.media_type),
-            operation: "decision.media".into(),
-            provider: Some(request.model.provider().to_owned()),
-            route: Some(request.model.api().name().to_owned()),
-        })
+        AiError::new(
+            AiErrorReason::Unsupported {
+                operation: "decision.media".into(),
+                provider: Some(request.model.provider().to_owned()),
+                route: Some(request.model.api().name().to_owned()),
+            },
+            format!("{NAME} takes {accepted} here; got {}", asset.media_type),
+        )
     };
 
     let media: Vec<&MediaAsset> = parts
@@ -483,12 +490,7 @@ pub(crate) fn to_response(
     route_id: &str,
     raw_body: &str,
 ) -> Result<DecisionResponse> {
-    if data.answers.len() != request.questions.len()
-        || !request
-            .questions
-            .iter()
-            .all(|q| data.answers.contains_key(q.name()))
-    {
+    if data.answers.len() != request.questions.len() {
         return Err(AiError::invalid_output(
             route_id,
             "System One answers do not match the requested questions",
@@ -496,11 +498,20 @@ pub(crate) fn to_response(
         ));
     }
 
-    let mut answers = Vec::with_capacity(request.questions.len());
-    for question in &request.questions {
-        let wire = data.answers.get(question.name()).expect("checked above");
-        answers.push(to_answer(question, wire, route_id, raw_body)?);
-    }
+    let answers = request
+        .questions
+        .iter()
+        .map(|question| {
+            let wire = data.answers.get(question.name()).ok_or_else(|| {
+                AiError::invalid_output(
+                    route_id,
+                    "System One answers do not match the requested questions",
+                    Some(raw_body.to_owned()),
+                )
+            })?;
+            to_answer(question, wire, route_id, raw_body)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let usage = data.usage.as_ref().map(|u| {
         let input_tokens = u.get("input_tokens").and_then(Value::as_u64);

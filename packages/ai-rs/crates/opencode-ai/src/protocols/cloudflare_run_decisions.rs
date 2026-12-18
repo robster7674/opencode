@@ -33,7 +33,6 @@ struct Envelope {
 enum EnvelopeResult {
     Direct(system_one::WireResponse),
     Completed {
-        #[allow(dead_code)]
         state: CompletedTag,
         result: system_one::WireResponse,
     },
@@ -61,7 +60,10 @@ impl DecisionProtocol for CloudflareRunDecisionsProtocol {
     fn encode_request(&self, request: &DecisionRequest) -> Result<Map<String, Value>> {
         let input = system_one::encode_body(request, SystemOneMediaInput::Root)?;
         let mut body = Map::new();
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         body.insert("input".into(), Value::Object(input));
         Ok(body)
     }
@@ -75,7 +77,11 @@ impl DecisionProtocol for CloudflareRunDecisionsProtocol {
             )
         })?;
         let inner = match envelope.result {
-            EnvelopeResult::Direct(res) | EnvelopeResult::Completed { result: res, .. } => res,
+            EnvelopeResult::Direct(res)
+            | EnvelopeResult::Completed {
+                state: CompletedTag::Completed,
+                result: res,
+            } => res,
         };
         system_one::to_response(inner, request, request.model.metadata_key(), ID, body)
     }

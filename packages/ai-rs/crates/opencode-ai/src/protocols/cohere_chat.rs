@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
 use crate::api::{Api, LanguageProtocol};
+use crate::classify::reported_code;
 use crate::error::{AiError, AiErrorReason, ProviderProblem, Result};
 use crate::protocols::shared::{
     fit_thinking_budget, flatten_tools, json_number_f64, subtract_tokens, sum_tokens,
@@ -20,7 +21,8 @@ use crate::schema::events::{
     ToolInputDeltaEvent, ToolInputEndEvent, ToolInputStartEvent, Usage,
 };
 use crate::schema::finish::{FinishDetails, FinishReason};
-use crate::schema::messages::{AssistantContentPart, Message, UserContentPart};
+use crate::schema::media::{MediaAsset, MediaKind};
+use crate::schema::messages::{AssistantContentPart, Message, ToolResultPart, UserContentPart};
 use crate::schema::options::NativeMetadata;
 use crate::schema::request::Request;
 use crate::schema::tools::{ToolChoice, ToolResultContentPart, ToolResultValue};
@@ -30,7 +32,6 @@ use crate::transport::sse::{SseOptions, SseStream};
 const ADAPTER: &str = "cohere-chat";
 pub const DEFAULT_BASE_URL: &str = "https://api.cohere.com/v2";
 pub const PATH: &str = "/chat";
-pub const NATIVE_KEYS: &[&str] = &["thinking"];
 
 const KNOWN_EVENT_TYPES: &[&str] = &[
     "message-start",
@@ -54,6 +55,50 @@ pub fn api() -> Api {
     Api::language("cohere-chat", Arc::new(CohereChatProtocol))
 }
 
+fn lower_image(media: &MediaAsset) -> Result<Value> {
+    if media.kind() != MediaKind::Image {
+        return Err(AiError::invalid_request(format!(
+            "Cohere Chat does not support media type {}",
+            media.media_type
+        )));
+    }
+    let url = media.wire_url().ok_or_else(|| {
+        AiError::invalid_request("Cohere Chat requires inline media (bytes or base64) or a URL")
+    })?;
+    Ok(json!({ "type": "image_url", "image_url": { "url": url } }))
+}
+
+fn tool_content(part: &ToolResultPart) -> Result<Value> {
+    let ToolResultValue::Content { value } = &part.result else {
+        return Ok(Value::String(tool_result_text(part)));
+    };
+    if !value
+        .iter()
+        .any(|item| matches!(item, ToolResultContentPart::File { .. }))
+    {
+        return Ok(Value::String(tool_result_text(part)));
+    }
+    // Command A+ accepts image_url directly in tool messages.
+    let mut content = Vec::with_capacity(value.len());
+    for item in value {
+        match item {
+            ToolResultContentPart::Text { text } => {
+                content.push(json!({ "type": "text", "text": text }))
+            }
+            ToolResultContentPart::File {
+                uri, data, mime, ..
+            } => {
+                let media = MediaAsset::from_tool_file(uri.as_deref(), data.as_deref(), mime)
+                    .ok_or_else(|| {
+                        AiError::invalid_request("Cohere Chat tool image requires data or a URL")
+                    })?;
+                content.push(lower_image(&media)?);
+            }
+        }
+    }
+    Ok(Value::Array(content))
+}
+
 impl LanguageProtocol for CohereChatProtocol {
     fn id(&self) -> &'static str {
         ADAPTER
@@ -61,10 +106,6 @@ impl LanguageProtocol for CohereChatProtocol {
 
     fn path(&self) -> &'static str {
         PATH
-    }
-
-    fn native_keys(&self) -> &'static [&'static str] {
-        NATIVE_KEYS
     }
 
     fn encode_request(&self, request: &Request) -> Result<Map<String, Value>> {
@@ -95,19 +136,10 @@ impl LanguageProtocol for CohereChatProtocol {
                 }
                 Message::Tool(tool_msg) => {
                     for part in &tool_msg.content {
-                        if let ToolResultValue::Content { value } = &part.result
-                            && value
-                                .iter()
-                                .any(|item| matches!(item, ToolResultContentPart::File { .. }))
-                        {
-                            return Err(AiError::invalid_request(
-                                "Cohere Chat does not support file content in tool results",
-                            ));
-                        }
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": part.id,
-                            "content": tool_result_text(part),
+                            "content": tool_content(part)?,
                         }));
                     }
                 }
@@ -118,22 +150,7 @@ impl LanguageProtocol for CohereChatProtocol {
                             UserContentPart::Text(t) => {
                                 content.push(json!({ "type": "text", "text": t.text }));
                             }
-                            UserContentPart::Media(m) => {
-                                if m.media.kind() != crate::schema::media::MediaKind::Image {
-                                    return Err(AiError::invalid_request(
-                                        "Cohere Chat user messages only support text and image media content for now",
-                                    ));
-                                }
-                                let url = m.media.wire_url().ok_or_else(|| {
-                                    AiError::invalid_request(
-                                        "Cohere Chat requires inline media (bytes or base64) or a URL",
-                                    )
-                                })?;
-                                content.push(json!({
-                                    "type": "image_url",
-                                    "image_url": { "url": url }
-                                }));
-                            }
+                            UserContentPart::Media(m) => content.push(lower_image(&m.media)?),
                         }
                     }
                     let mut obj = Map::new();
@@ -218,7 +235,10 @@ impl LanguageProtocol for CohereChatProtocol {
         }
 
         let mut body = Map::new();
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         body.insert("messages".into(), Value::Array(messages));
         body.insert("stream".into(), Value::Bool(true));
 
@@ -295,77 +315,83 @@ impl LanguageProtocol for CohereChatProtocol {
             },
         );
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StreamPhase {
+            Reading,
+            Done,
+        }
+
         let stream = futures_util::stream::unfold(
             (
                 sse,
                 state,
                 VecDeque::<StreamEvent>::new(),
-                false,
+                StreamPhase::Reading,
                 include_raw,
             ),
-            |(mut sse, mut state, mut pending, mut finished, include_raw)| async move {
+            |(mut sse, mut state, mut pending, mut phase, include_raw)| async move {
                 loop {
                     if let Some(ev) = pending.pop_front() {
-                        return Some((Ok(ev), (sse, state, pending, finished, include_raw)));
+                        return Some((Ok(ev), (sse, state, pending, phase, include_raw)));
                     }
-                    if finished {
+                    if phase == StreamPhase::Done {
                         return None;
                     }
                     match sse.next().await {
                         Some(Ok(frame)) => {
-                            let raw_json: Value = match serde_json::from_str(&frame.data) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    finished = true;
-                                    return Some((
-                                        Err(AiError::invalid_output(
-                                            ADAPTER,
-                                            format!("Invalid JSON in Cohere Chat SSE chunk: {err}"),
-                                            Some(frame.data),
-                                        )),
-                                        (sse, state, pending, finished, include_raw),
-                                    ));
+                            let step_res = if !include_raw
+                                && let Some(fast) = state.try_step_content_delta(&frame.data)
+                            {
+                                fast
+                            } else {
+                                match serde_json::from_str::<Value>(&frame.data) {
+                                    Ok(raw_json) => {
+                                        if include_raw {
+                                            pending.push_back(StreamEvent::Raw(RawEvent {
+                                                data: raw_json.clone(),
+                                            }));
+                                        }
+                                        state.step(&raw_json, &frame.data)
+                                    }
+                                    Err(err) => Err(AiError::invalid_output(
+                                        ADAPTER,
+                                        format!("Invalid JSON in Cohere Chat SSE chunk: {err}"),
+                                        Some(frame.data),
+                                    )),
                                 }
                             };
-                            if include_raw {
-                                pending.push_back(StreamEvent::Raw(RawEvent {
-                                    data: raw_json.clone(),
-                                }));
-                            }
-                            match state.step(&raw_json, &frame.data) {
+                            match step_res {
                                 Ok(events) => {
                                     pending.extend(events);
                                     if state.finished {
-                                        finished = true;
+                                        phase = StreamPhase::Done;
                                     }
                                 }
                                 Err(err) => {
-                                    finished = true;
+                                    phase = StreamPhase::Done;
                                     return Some((
                                         Err(err),
-                                        (sse, state, pending, finished, include_raw),
+                                        (sse, state, pending, phase, include_raw),
                                     ));
                                 }
                             }
                         }
                         Some(Err(err)) => {
-                            finished = true;
-                            return Some((Err(err), (sse, state, pending, finished, include_raw)));
+                            phase = StreamPhase::Done;
+                            return Some((Err(err), (sse, state, pending, phase, include_raw)));
                         }
                         None => {
-                            finished = true;
+                            phase = StreamPhase::Done;
                             if !state.finished {
                                 return Some((
-                                    Err(AiError::new(AiErrorReason::Provider {
-                                        message: "Cohere Chat stream ended without message-end"
-                                            .into(),
-                                        body: None,
-                                        http: None,
-                                        code: None,
-                                        problem: ProviderProblem::IncompleteStream,
-                                        retry_after_ms: None,
-                                    })),
-                                    (sse, state, pending, finished, include_raw),
+                                    Err(AiError::new(
+                                        AiErrorReason::Provider {
+                                            problem: ProviderProblem::IncompleteStream,
+                                            retry_after: None,
+                                        },
+                                        "Cohere Chat stream ended without message-end",
+                                    )),
+                                    (sse, state, pending, phase, include_raw),
                                 ));
                             }
                         }
@@ -431,6 +457,74 @@ struct CohereStreamState {
 }
 
 impl CohereStreamState {
+    fn try_step_content_delta(&mut self, raw_str: &str) -> Option<Result<Vec<StreamEvent>>> {
+        #[derive(serde::Deserialize)]
+        struct WireContent<'a> {
+            #[serde(borrow, default)]
+            text: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            thinking: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct WireMessage<'a> {
+            #[serde(borrow)]
+            content: WireContent<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct WireDelta<'a> {
+            #[serde(borrow)]
+            message: WireMessage<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct HotContentDelta<'a> {
+            #[serde(rename = "type", borrow)]
+            ev_type: std::borrow::Cow<'a, str>,
+            index: u64,
+            #[serde(borrow)]
+            delta: WireDelta<'a>,
+        }
+
+        let parsed: HotContentDelta<'_> = serde_json::from_str(raw_str).ok()?;
+        if parsed.ev_type != "content-delta" {
+            return None;
+        }
+        let id = parsed.index.to_string();
+        let mut events = Vec::with_capacity(2);
+        if let Some(th) = parsed.delta.message.content.thinking {
+            if self.open_reasoning.insert(id.clone()) {
+                events.push(StreamEvent::ReasoningStart(ReasoningStartEvent {
+                    id: id.clone(),
+                    native: None,
+                }));
+            }
+            if !th.is_empty() {
+                events.push(StreamEvent::ReasoningDelta(ReasoningDeltaEvent {
+                    id,
+                    text: th.into_owned(),
+                    native: None,
+                }));
+            }
+        } else {
+            let txt = parsed.delta.message.content.text;
+            if self.open_text.insert(id.clone()) {
+                events.push(StreamEvent::TextStart(TextStartEvent {
+                    id: id.clone(),
+                    native: None,
+                }));
+            }
+            if let Some(txt) = txt
+                && !txt.is_empty()
+            {
+                events.push(StreamEvent::TextDelta(TextDeltaEvent {
+                    id,
+                    text: txt.into_owned(),
+                    native: None,
+                }));
+            }
+        }
+        Some(Ok(events))
+    }
+
     fn step(&mut self, raw: &Value, raw_str: &str) -> Result<Vec<StreamEvent>> {
         let Some(obj) = raw.as_object() else {
             return Err(AiError::invalid_output(
@@ -652,6 +746,22 @@ impl CohereStreamState {
                     .get("finish_reason")
                     .and_then(Value::as_str)
                     .ok_or_else(|| malformed(raw_str, "message-end missing finish_reason"))?;
+                let finish = map_finish_reason(raw_reason);
+                if finish.reason == FinishReason::Error {
+                    return Err(AiError::new(
+                        AiErrorReason::Provider {
+                            problem: if raw_reason == "TIMEOUT" {
+                                ProviderProblem::Internal
+                            } else {
+                                ProviderProblem::Unknown
+                            },
+                            retry_after: None,
+                        },
+                        format!("Cohere Chat stopped with {raw_reason}"),
+                    )
+                    .with_body(Some(raw_str.to_owned()))
+                    .with_code(reported_code(Some(raw_str), None)));
+                }
                 // Close any open reasoning / text blocks
                 for id in std::mem::take(&mut self.open_reasoning) {
                     events.push(StreamEvent::ReasoningEnd(ReasoningEndEvent {
@@ -683,7 +793,6 @@ impl CohereStreamState {
                         None,
                     ));
                 }
-                let finish = map_finish_reason(raw_reason);
                 let usage = delta.get("usage").and_then(map_usage);
                 events.push(StreamEvent::Finish(FinishEvent {
                     finish,
@@ -776,4 +885,29 @@ fn map_usage(value: &Value) -> Option<Usage> {
         native: Some(native),
         ..Usage::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_and_timeout_finish_reasons_return_provider_error() {
+        for (raw_reason, expected_problem) in [
+            ("ERROR", ProviderProblem::Unknown),
+            ("TIMEOUT", ProviderProblem::Internal),
+        ] {
+            let mut state = CohereStreamState::default();
+            let raw =
+                format!(r#"{{"type":"message-end","delta":{{"finish_reason":"{raw_reason}"}}}}"#);
+            let parsed: Value = serde_json::from_str(&raw).expect("json");
+            let err = state
+                .step(&parsed, &raw)
+                .expect_err("expected provider error");
+            assert!(matches!(
+                err.reason(),
+                AiErrorReason::Provider { problem, .. } if *problem == expected_problem
+            ));
+        }
+    }
 }

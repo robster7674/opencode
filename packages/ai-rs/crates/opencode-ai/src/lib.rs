@@ -3,70 +3,147 @@
 //! # Core guarantees
 //! - **Plain data:** `Message`, content parts, `StreamEvent`, `Usage`, `FinishDetails`, and `Model`
 //!   are plain serializable values.
-//! - **Models come only from providers:** build models via `provider.model(id)` or
-//!   `provider.model_with(id, definition)`.
+//! - **Models come only from providers:** build models via typed provider handles
+//!   (`OpenAi::from_env().model(id)`, `Anthropic::from_env().model(id)`) or fallible
+//!   `Provider::try_model(id)` on custom providers.
 //! - **One error type:** every failure is an [`AiError`] with a typed [`AiErrorReason`],
-//!   [`AiError::is_retryable`], [`AiError::retry_after_ms`], and optional [`AiError::partial`].
-//! - **Open by default:** unknown `native` keys pass through unchanged on every API.
+//!   [`AiError::is_retryable`], [`AiError::retry_after`], and optional [`AiError::partial`].
+//! - **Typed provider options:** per-provider options validate against the target wire protocol,
+//!   with raw JSON wire overrides routed through [`HttpOptions::body`].
+
+#![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod api;
 pub(crate) mod async_tools;
 pub mod auth;
-pub mod classify;
+pub(crate) mod catalog;
+pub(crate) mod classify;
 pub mod client;
+/// Unified error type (`AiError`), tagged failure reasons (`AiErrorReason`), and HTTP/transport diagnostics.
 pub mod error;
 #[cfg(feature = "experimental")]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental")))]
 pub mod experimental;
+#[cfg(any(feature = "image", feature = "video"))]
+pub(crate) mod generation;
 pub mod loop_runner;
 pub mod media;
 pub(crate) mod partial_json;
-pub mod protocols;
+pub(crate) mod protocols;
 pub mod provider;
 pub mod providers;
-pub mod response;
+pub(crate) mod response;
+/// Canonical plain-data schema types for messages, content parts, tools, requests, events, usage, media, and options.
 pub mod schema;
+/// Redacted credential wrapper (`Secret`) that masks values in `Debug`, `Display`, and `Serialize`.
 pub mod secret;
+#[cfg(feature = "testing")]
+#[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+pub mod testing;
 pub mod tool;
 pub mod transport;
 
+#[cfg(all(test, feature = "anthropic"))]
+mod anthropic_threads_unit_tests;
+#[cfg(all(fuzzing, feature = "all-providers"))]
+#[doc(hidden)]
+pub mod fuzz_support;
+#[cfg(all(
+    test,
+    feature = "image",
+    feature = "video",
+    feature = "openai",
+    feature = "google",
+    feature = "xai"
+))]
+mod media_unit_tests;
+
+#[cfg(test)]
+mod property_tests;
 #[cfg(test)]
 mod tools_unit_tests;
+#[cfg(test)]
+mod websocket_pool_unit_tests;
 
-/// Public API constructors (`apis::chat_completions()`, `apis::messages()`, `apis::converse()`, `apis::gemini()`, ...).
+/// Reusable public wire API constructors matching `@opencode/ai/apis`.
 pub mod apis {
+    #[cfg(any(
+        feature = "alibaba",
+        feature = "amazon-bedrock",
+        feature = "anthropic",
+        feature = "anthropic-compatible",
+        feature = "azure",
+        feature = "cloudflare-ai-gateway",
+        feature = "google-vertex",
+        feature = "meta",
+        feature = "minimax",
+        feature = "moonshot",
+        feature = "opencode",
+        feature = "vercel-ai-gateway",
+        feature = "zai-coding-plan"
+    ))]
     pub use crate::protocols::anthropic_messages::api as messages;
-    #[cfg(feature = "transcription")]
-    pub use crate::protocols::assemblyai_transcription::api as assemblyai_transcription;
     #[cfg(feature = "amazon-bedrock")]
     pub use crate::protocols::bedrock_converse::api as converse;
-    #[cfg(feature = "speech")]
-    pub use crate::protocols::cartesia_speech::api as cartesia_speech;
+    #[cfg(feature = "cohere")]
     pub use crate::protocols::cohere_chat::api as cohere_chat;
-    #[cfg(feature = "speech")]
-    pub use crate::protocols::deepgram_speech::api as deepgram_speech;
-    #[cfg(feature = "transcription")]
-    pub use crate::protocols::deepgram_transcription::api as deepgram_transcription;
-    #[cfg(feature = "speech")]
-    pub use crate::protocols::elevenlabs_speech::api as elevenlabs_speech;
-    #[cfg(feature = "transcription")]
-    pub use crate::protocols::elevenlabs_transcription::api as elevenlabs_transcription;
     #[cfg(feature = "google")]
     pub use crate::protocols::gemini::api as gemini;
     #[cfg(feature = "google")]
     pub use crate::protocols::google_interactions::api as google_interactions;
-    #[cfg(feature = "speech")]
-    pub use crate::protocols::google_speech::api as google_speech;
-    #[cfg(feature = "transcription")]
-    pub use crate::protocols::google_transcription::api as google_transcription;
+    #[cfg(feature = "mistral")]
     pub use crate::protocols::mistral_chat::api as mistral_chat;
+    #[cfg(any(
+        feature = "alibaba",
+        feature = "amazon-bedrock",
+        feature = "cloudflare-ai-gateway",
+        feature = "digitalocean",
+        feature = "meta",
+        feature = "minimax",
+        feature = "moonshot",
+        feature = "openai-compatible",
+        feature = "openrouter",
+        feature = "venice",
+        feature = "vercel-ai-gateway",
+        feature = "xai",
+        feature = "zai-coding-plan"
+    ))]
     pub use crate::protocols::open_responses::api as responses;
+    #[cfg(any(
+        feature = "alibaba",
+        feature = "amazon-bedrock",
+        feature = "azure",
+        feature = "baseten",
+        feature = "cerebras",
+        feature = "cloudflare-ai-gateway",
+        feature = "cloudflare-workers-ai",
+        feature = "cohere",
+        feature = "deepinfra",
+        feature = "deepseek",
+        feature = "digitalocean",
+        feature = "fireworks",
+        feature = "google-vertex",
+        feature = "groq",
+        feature = "meta",
+        feature = "minimax",
+        feature = "moonshot",
+        feature = "openai",
+        feature = "openai-compatible",
+        feature = "opencode",
+        feature = "openrouter",
+        feature = "togetherai",
+        feature = "venice",
+        feature = "vercel-ai-gateway",
+        feature = "xai",
+        feature = "zai",
+        feature = "zai-coding-plan"
+    ))]
     pub use crate::protocols::openai_chat::api as chat_completions;
     #[cfg(feature = "embedding")]
     pub use crate::protocols::openai_embeddings::api as openai_embeddings;
-    #[cfg(feature = "speech")]
-    pub use crate::protocols::openai_speech::api as openai_speech;
-    #[cfg(feature = "transcription")]
-    pub use crate::protocols::openai_transcription::api as openai_transcription;
+    #[cfg(feature = "image")]
+    pub use crate::protocols::openai_images::api as openai_images;
     #[cfg(feature = "decision")]
     pub use crate::protocols::system_one::api as system_one;
 }
@@ -74,12 +151,21 @@ pub mod apis {
 /// Top-level convenience verbs backed by a lazy default HTTP [`Client`].
 #[cfg(feature = "reqwest-transport")]
 pub mod ai {
+    use std::path::Path;
     use std::sync::LazyLock;
 
-    use crate::client::{Client, RunOptions};
+    #[cfg(feature = "decision")]
+    use crate::client::DecideCall;
+    #[cfg(feature = "embedding")]
+    use crate::client::EmbedCall;
+    #[cfg(feature = "experimental")]
+    use crate::client::ExtractCall;
+    use crate::client::{
+        Client, CompactCall, CompactCheckpointCall, GenerateCall, LoopCall, StreamCall, TextCall,
+    };
     use crate::error::Result;
-    use crate::loop_runner::{Collected, LoopOptions};
-    use crate::schema::events::{EventStream, TextResponse};
+    use crate::schema::events::CompactionMechanism;
+    use crate::schema::media::MediaAsset;
     use crate::schema::request::Request;
 
     static DEFAULT_CLIENT: LazyLock<Client> = LazyLock::new(Client::default_http);
@@ -90,232 +176,110 @@ pub mod ai {
     }
 
     /// Run one model call and return its answer text; fails with `Incomplete` unless finish is `stop`.
-    pub async fn text(request: Request) -> Result<String> {
-        DEFAULT_CLIENT.text(request).await
+    pub fn text(request: Request) -> TextCall<'static> {
+        DEFAULT_CLIENT.text(request)
     }
 
-    /// Run [`text`] with per-call [`RunOptions`].
-    pub async fn text_with(request: Request, options: RunOptions) -> Result<String> {
-        DEFAULT_CLIENT.text_with(request, options).await
+    /// Run one model call and fold its events into a [`crate::TextResponse`].
+    pub fn generate(request: Request) -> GenerateCall<'static> {
+        DEFAULT_CLIENT.generate(request)
     }
 
-    /// Run one model call and fold its events into a [`TextResponse`].
-    pub async fn generate(request: Request) -> Result<TextResponse> {
-        DEFAULT_CLIENT.generate(request).await
+    /// Stream provider-neutral [`StreamEvent`](crate::StreamEvent)s for one model call.
+    pub fn stream(request: Request) -> StreamCall<'static> {
+        DEFAULT_CLIENT.stream(request)
     }
 
-    /// Run [`generate`] with per-call [`RunOptions`].
-    pub async fn generate_with(request: Request, options: RunOptions) -> Result<TextResponse> {
-        DEFAULT_CLIENT.generate_with(request, options).await
+    /// Run a multi-step agent tool loop returning a fluent [`LoopCall`].
+    pub fn agent_loop(request: Request) -> LoopCall<'static> {
+        DEFAULT_CLIENT.agent_loop(request)
     }
 
-    /// Stream provider-neutral [`StreamEvent`]s for one model call.
-    pub async fn stream(request: Request) -> Result<EventStream> {
-        DEFAULT_CLIENT.stream(request).await
+    /// Asynchronously read a local media file into an owned `Bytes` [`MediaAsset`].
+    pub async fn file(path: impl AsRef<Path>) -> Result<MediaAsset> {
+        MediaAsset::from_file(path).await
     }
 
-    /// Run [`stream`] with per-call [`RunOptions`].
-    pub async fn stream_with(request: Request, options: RunOptions) -> Result<EventStream> {
-        DEFAULT_CLIENT.stream_with(request, options).await
+    /// Access media asset I/O verbs (`bytes`, `base64`, `data_url`, `chunks`, `materialize`, `write`) on the default client.
+    pub fn media() -> crate::client::MediaClient<'static> {
+        DEFAULT_CLIENT.media()
     }
 
-    /// Run a multi-step agent tool loop returning a single provider-neutral [`EventStream`].
-    pub async fn loop_stream(request: Request, options: LoopOptions) -> Result<EventStream> {
-        DEFAULT_CLIENT.loop_stream(request, options).await
+    /// Access image generation and editing verbs on the default client.
+    #[cfg(feature = "image")]
+    pub fn image() -> crate::media::image::ImageClient<'static> {
+        DEFAULT_CLIENT.image()
     }
 
-    /// Fold an [`EventStream`] from `stream` or `loop_stream` into a [`Collected`] result.
-    pub async fn collect(stream: EventStream) -> Result<Collected> {
-        DEFAULT_CLIENT.collect(stream).await
+    /// Access video generation verbs on the default client.
+    #[cfg(feature = "video")]
+    pub fn video() -> crate::media::video::VideoClient<'static> {
+        DEFAULT_CLIENT.video()
     }
 
-    /// Read a local media file into a [`MediaAsset`](crate::MediaAsset).
-    pub fn file(path: impl AsRef<std::path::Path>) -> Result<crate::schema::media::MediaAsset> {
-        crate::schema::media::MediaAsset::from_file(path)
-    }
-
-    /// Materialize a [`MediaAsset`](crate::MediaAsset) into owned bytes.
-    pub async fn bytes(asset: &crate::schema::media::MediaAsset) -> Result<bytes::Bytes> {
-        DEFAULT_CLIENT.bytes(asset).await
-    }
-
-    /// Write a [`MediaAsset`](crate::MediaAsset) atomically to disk.
-    pub async fn write(
-        asset: &crate::schema::media::MediaAsset,
-        path: impl AsRef<std::path::Path>,
-    ) -> Result<()> {
-        DEFAULT_CLIENT.write(asset, path).await
-    }
-
-    /// Speech generation verbs backed by the default client.
+    /// Access speech generation verbs on the default client.
     #[cfg(feature = "speech")]
-    pub mod speech {
-        use super::DEFAULT_CLIENT;
-        use crate::client::RunOptions;
-        use crate::error::Result;
-        use crate::media::speech::{SpeechEventStream, SpeechRequest, SpeechResponse};
-
-        pub async fn generate(request: SpeechRequest) -> Result<SpeechResponse> {
-            DEFAULT_CLIENT.speech().generate(request).await
-        }
-
-        pub async fn generate_with(
-            request: SpeechRequest,
-            options: RunOptions,
-        ) -> Result<SpeechResponse> {
-            DEFAULT_CLIENT
-                .speech()
-                .generate_with(request, options)
-                .await
-        }
-
-        pub async fn stream(request: SpeechRequest) -> Result<SpeechEventStream> {
-            DEFAULT_CLIENT.speech().stream(request).await
-        }
-
-        pub async fn stream_with(
-            request: SpeechRequest,
-            options: RunOptions,
-        ) -> Result<SpeechEventStream> {
-            DEFAULT_CLIENT.speech().stream_with(request, options).await
-        }
+    pub fn speech() -> crate::media::speech::SpeechClient<'static> {
+        DEFAULT_CLIENT.speech()
     }
 
-    /// Transcription verbs backed by the default client.
+    /// Access transcription verbs on the default client.
     #[cfg(feature = "transcription")]
-    pub mod transcription {
-        use super::DEFAULT_CLIENT;
-        use crate::client::RunOptions;
-        use crate::error::Result;
-        use crate::media::job::{AwaitOptions, Job, JobOptions, JobStatus};
-        use crate::media::transcription::{
-            TranscriptionEventStream, TranscriptionRequest, TranscriptionResponse,
-        };
-        use crate::provider::Model;
-
-        pub async fn generate(request: TranscriptionRequest) -> Result<TranscriptionResponse> {
-            DEFAULT_CLIENT.transcription().generate(request).await
-        }
-
-        pub async fn generate_with(
-            request: TranscriptionRequest,
-            options: AwaitOptions,
-        ) -> Result<TranscriptionResponse> {
-            DEFAULT_CLIENT
-                .transcription()
-                .generate_with(request, options)
-                .await
-        }
-
-        pub async fn stream(request: TranscriptionRequest) -> Result<TranscriptionEventStream> {
-            DEFAULT_CLIENT.transcription().stream(request).await
-        }
-
-        pub async fn stream_with(
-            request: TranscriptionRequest,
-            options: AwaitOptions,
-        ) -> Result<TranscriptionEventStream> {
-            DEFAULT_CLIENT
-                .transcription()
-                .stream_with(request, options)
-                .await
-        }
-
-        pub async fn start(request: TranscriptionRequest) -> Result<Job> {
-            DEFAULT_CLIENT.transcription().start(request).await
-        }
-
-        pub async fn start_with(request: TranscriptionRequest, options: RunOptions) -> Result<Job> {
-            DEFAULT_CLIENT
-                .transcription()
-                .start_with(request, options)
-                .await
-        }
-
-        pub async fn status(model: &Model, id: &str) -> Result<JobStatus> {
-            DEFAULT_CLIENT.transcription().status(model, id).await
-        }
-
-        pub async fn status_with(
-            model: &Model,
-            id: &str,
-            options: JobOptions,
-        ) -> Result<JobStatus> {
-            DEFAULT_CLIENT
-                .transcription()
-                .status_with(model, id, options)
-                .await
-        }
-
-        pub async fn result(model: &Model, id: &str) -> Result<TranscriptionResponse> {
-            DEFAULT_CLIENT.transcription().result(model, id).await
-        }
-
-        pub async fn result_with(
-            model: &Model,
-            id: &str,
-            options: JobOptions,
-        ) -> Result<TranscriptionResponse> {
-            DEFAULT_CLIENT
-                .transcription()
-                .result_with(model, id, options)
-                .await
-        }
-
-        pub async fn cancel(model: &Model, id: &str) -> Result<()> {
-            DEFAULT_CLIENT.transcription().cancel(model, id).await
-        }
-
-        pub async fn cancel_with(model: &Model, id: &str, options: JobOptions) -> Result<()> {
-            DEFAULT_CLIENT
-                .transcription()
-                .cancel_with(model, id, options)
-                .await
-        }
+    pub fn transcription() -> crate::media::transcription::TranscriptionClient<'static> {
+        DEFAULT_CLIENT.transcription()
     }
 
     /// Embed one or more values with an embedding model.
     #[cfg(feature = "embedding")]
-    pub async fn embed(
-        request: crate::media::embedding::EmbeddingRequest,
-    ) -> Result<crate::media::embedding::EmbeddingResponse> {
-        DEFAULT_CLIENT.embed(request).await
-    }
-
-    /// Run [`embed`] with per-call [`RunOptions`].
-    #[cfg(feature = "embedding")]
-    pub async fn embed_with(
-        request: crate::media::embedding::EmbeddingRequest,
-        options: RunOptions,
-    ) -> Result<crate::media::embedding::EmbeddingResponse> {
-        DEFAULT_CLIENT.embed_with(request, options).await
+    pub fn embed(request: crate::media::embedding::EmbeddingRequest) -> EmbedCall<'static> {
+        DEFAULT_CLIENT.embed(request)
     }
 
     /// Answer typed predicate, choice, and score questions with a decision model.
     #[cfg(feature = "decision")]
-    pub async fn decide(
-        request: crate::media::decision::DecisionRequest,
-    ) -> Result<crate::media::decision::DecisionResponse> {
-        DEFAULT_CLIENT.decide(request).await
+    pub fn decide(request: crate::media::decision::DecisionRequest) -> DecideCall<'static> {
+        DEFAULT_CLIENT.decide(request)
     }
 
-    /// Run [`decide`] with per-call [`RunOptions`].
-    #[cfg(feature = "decision")]
-    pub async fn decide_with(
-        request: crate::media::decision::DecisionRequest,
-        options: RunOptions,
-    ) -> Result<crate::media::decision::DecisionResponse> {
-        DEFAULT_CLIENT.decide_with(request, options).await
+    /// Experimental: extract typed fields from text with an extraction model.
+    #[cfg(feature = "experimental")]
+    pub fn extract(request: crate::media::extraction::ExtractionRequest) -> ExtractCall<'static> {
+        DEFAULT_CLIENT.extract(request)
+    }
+
+    /// Whether `request`'s model API supports compaction through `mechanism`.
+    pub fn can_compact(request: &Request, mechanism: CompactionMechanism) -> bool {
+        DEFAULT_CLIENT.can_compact(request, mechanism)
+    }
+
+    /// Run explicit endpoint compaction (`POST /responses/compact`).
+    pub fn compact(request: Request) -> CompactCall<'static> {
+        DEFAULT_CLIENT.compact(request)
+    }
+
+    /// Run trigger compaction (`compaction_trigger`), returning one encrypted checkpoint.
+    pub fn compact_checkpoint(request: Request) -> CompactCheckpointCall<'static> {
+        DEFAULT_CLIENT.compact_checkpoint(request)
     }
 }
 
-pub use api::{Api, ApiKind, ApiOverrides, CompiledRequest, LanguageProtocol};
-pub use client::{Client, ClientBuilder, RunOptions};
+pub use api::{Api, ApiKind, ApiOverrides, CompiledRequest};
+#[cfg(feature = "decision")]
+pub use client::DecideCall;
+#[cfg(feature = "embedding")]
+pub use client::EmbedCall;
+#[cfg(feature = "experimental")]
+pub use client::ExtractCall;
+pub use client::{
+    Client, ClientBuilder, CompactCall, CompactCheckpointCall, GenerateCall, LoopCall, MediaClient,
+    RunOptions, StreamCall, TextCall,
+};
 pub use error::{
     AiError, AiErrorReason, HttpContext, HttpRateLimitDetails, JobIncompleteState, NetworkDelivery,
     NetworkPhase, NetworkRecovery, ProviderProblem, Result, TimeoutScope, TransportOperation,
     TransportType,
 };
+pub use futures_core::Stream;
 pub use loop_runner::{Collected, LoopOptions, LoopState};
 #[cfg(feature = "decision")]
 pub use media::decision::{
@@ -327,40 +291,71 @@ pub use media::decision::{
 pub use media::embedding::{
     EmbeddingInputType, EmbeddingRequest, EmbeddingResponse, EmbeddingValue,
 };
+#[cfg(feature = "image")]
+pub use media::image::{
+    ImageClient, ImageEvent, ImageEventStream, ImageFinishEvent, ImageRequest, ImageResponse,
+};
 pub use media::job::{
-    AwaitOptions, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, Job, JobOptions, JobStatus,
-    PollConfig, ProgressEvent,
+    AwaitOptions, Clock, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_TIMEOUT, Job, JobOptions, JobStatus,
+    PollConfig, ProgressEvent, SystemClock,
 };
 #[cfg(feature = "speech")]
 pub use media::speech::{
-    SpeechClient, SpeechEvent, SpeechEventStream, SpeechFinishEvent, SpeechProtocol, SpeechRequest,
-    SpeechResponse, SpeechSpeed, SpeechTimestamp, SpeechVoice,
+    SpeechClient, SpeechEvent, SpeechEventStream, SpeechFinishEvent, SpeechRequest, SpeechResponse,
+    SpeechSpeed, SpeechTimestamp, SpeechVoice,
 };
 #[cfg(feature = "transcription")]
 pub use media::transcription::{
     SpeakerCount, TranscriptionClient, TranscriptionEvent, TranscriptionEventStream,
-    TranscriptionFinishEvent, TranscriptionKind, TranscriptionProtocol, TranscriptionRequest,
-    TranscriptionResponse, TranscriptionSegment, TranscriptionTimestamps, TranscriptionWord,
+    TranscriptionFinishEvent, TranscriptionKind, TranscriptionRequest, TranscriptionResponse,
+    TranscriptionSegment, TranscriptionTimestamps, TranscriptionWord,
+};
+#[cfg(feature = "video")]
+pub use media::video::{
+    VideoClient, VideoEvent, VideoEventStream, VideoFinishEvent, VideoRequest, VideoResponse,
 };
 pub use provider::{AuthResolver, AuthSource, Model, ModelDefinition, Provider, ProviderBuilder};
 pub use schema::events::{
-    AudioMeter, EventStream, ExperimentalUsage, FinishEvent, ImageMeter, StreamEvent, TextResponse,
-    Usage, UsageCost, UsageCostSource, UsageFlow, VideoMeter,
+    AudioMeter, CompactionCheckpointResponse, CompactionMechanism, CompactionResponse, EventStream,
+    ExperimentalUsage, FinishEvent, ImageMeter, MediaEvent, RawEvent, ReasoningDeltaEvent,
+    ReasoningEndEvent, ReasoningStartEvent, StepFinishEvent, StepStartEvent, StreamEvent,
+    TextDeltaEvent, TextEndEvent, TextResponse, TextStartEvent, ToolCallEvent, ToolInputDeltaEvent,
+    ToolInputEndEvent, ToolInputErrorEvent, ToolInputStartEvent, ToolResultEvent, Usage, UsageCost,
+    UsageCostSource, UsageFlow, VideoMeter,
 };
 pub use schema::finish::{FinishDetails, FinishReason, PartialResponse};
-pub use schema::media::{MediaAsset, MediaInfo, MediaKind, MediaSource, detect_media_type};
+pub use schema::ids::{ModelId, ProviderId};
+pub use schema::media::{
+    InlineMedia, MediaAsset, MediaInfo, MediaKind, MediaSource, detect_media_type, kind_of,
+};
 pub use schema::messages::{
-    AssistantContentPart, AssistantMessage, CompactionPart, EffortPart, MediaPart, Message,
-    ReasoningPart, SystemMessage, SystemPart, TextPart, ToolCallPart, ToolMessage, ToolResultPart,
-    UserContentPart, UserMessage,
+    AssistantContentPart, AssistantMessage, CompactionContent, CompactionPart, EffortPart,
+    MediaPart, Message, MessagePhase, ReasoningPart, SystemMessage, SystemPart, TextPart,
+    ToolCallPart, ToolMessage, ToolResultPart, UserContentPart, UserMessage,
 };
 pub use schema::options::{
-    CacheHint, CacheHintKind, CacheMessagesPolicy, CachePolicy, CachePolicyObject, CacheTarget,
+    AnthropicSpeed, AspectRatio, CacheCapabilities, CacheHint, CacheHintKind, CacheMessagesPolicy,
+    CachePolicy, CachePolicyObject, CachePrice, CacheTarget, CacheTierConfig, CacheWritePrice,
     Capabilities, ClientTls, Compatibility, DEFAULT_CHUNK_TIMEOUT, DEFAULT_HEADERS_TIMEOUT,
-    ExplicitCacheCapability, FreeformFormat, HttpOptions, MaxTokensField, MediaInput,
-    NativeMetadata, NativeOptions, ReasoningEffort, RequestEncoding, Timeout, TimeoutConfig,
-    ToolCapabilities, ToolSchemaSanitizer, ToolUpdateKind,
+    ExplicitCacheCapability, FreeformFormat, HttpOptions, MaxTokensField, MediaInput, ModelCost,
+    ModelLimits, ModelModalities, NativeMetadata, ReasoningBudget, ReasoningCapabilities,
+    ReasoningDefault, ReasoningEffort, RequestEncoding, Resolution, ServiceTier, SpeechFormat,
+    TextCost, Timeout, TimeoutConfig, TokenPrice, ToolCapabilities, ToolChoiceCapability,
+    ToolSchemaSanitizer, ToolUpdateKind, UnitCost,
 };
+#[cfg(feature = "decision")]
+pub use schema::provider_options::DecisionProviderOptions;
+#[cfg(feature = "embedding")]
+pub use schema::provider_options::EmbeddingProviderOptions;
+#[cfg(feature = "image")]
+pub use schema::provider_options::ImageProviderOptions;
+pub use schema::provider_options::ProviderOptions;
+#[cfg(feature = "speech")]
+pub use schema::provider_options::SpeechProviderOptions;
+#[cfg(feature = "transcription")]
+pub use schema::provider_options::TranscriptionProviderOptions;
+#[cfg(feature = "video")]
+pub use schema::provider_options::VideoProviderOptions;
 pub use schema::request::Request;
 pub use schema::tools::{
     Freeform, ToolChanges, ToolChoice, ToolDefinition, ToolEntry, ToolNamespace,
@@ -369,10 +364,16 @@ pub use schema::tools::{
 pub use schemars::JsonSchema;
 pub use secret::Secret;
 pub use tool::{
-    IntoRequestTool, Tool, ToolExecuteContext, ToolFailure, ToolModelOutputInput, TypedToolBuilder,
+    IntoRequestTool, Tool, ToolExecuteContext, ToolFailure, ToolHandler, ToolModelOutputInput,
+    TypedToolBuilder, TypedToolExecutor,
 };
+#[cfg(feature = "reqwest-transport")]
+pub use transport::ReqwestTransport;
+#[cfg(feature = "websocket")]
+pub use transport::TungsteniteConnector;
 pub use transport::{
-    ChannelCheckpoint, Continuation, ContinuationAttempt, HttpMiddleware, HttpRequest,
-    HttpResponse, MemoryContinuation, Next, Transport, TransportError, WebSocketChannel,
-    WebSocketConnector, WebSocketFrame, WebSocketHandshake, WebSocketOptions, middleware_fn,
+    HttpMiddleware, HttpRequest, HttpResponse, Next, RedirectMode, TimedBodyStream, Transport,
+    TransportError, WebSocketChannel, WebSocketConnector, WebSocketEvent, WebSocketEventType,
+    WebSocketFallback, WebSocketFrame, WebSocketHandshake, WebSocketHookContext, WebSocketOptions,
+    WebSocketPool, WebSocketPoolSettings, WebSocketSource, middleware_fn,
 };

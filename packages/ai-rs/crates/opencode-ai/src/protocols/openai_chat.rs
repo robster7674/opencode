@@ -5,11 +5,16 @@
 //! Groq, OpenRouter, Venice, DigitalOcean, Vercel AI Gateway, Cloudflare, ...),
 //! and OpenCode Zen/Go Chat routes.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-
+use serde::de::{
+    self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Value, json};
 
 use crate::api::{Api, LanguageProtocol};
@@ -17,17 +22,16 @@ use crate::classify::{ProviderFailureInput, classify_provider_failure, reported_
 use crate::error::{AiError, AiErrorReason, ProviderProblem, Result};
 use crate::protocols::openai_freeform::{self, CustomToolSpec};
 use crate::protocols::prepare::apply_cache_policy;
-use crate::protocols::regional_shared::sanitize_tool_definition;
 use crate::protocols::shared::{
     CacheControlBudget, apply_openai_request_ttl, flatten_tools, join_text, json_number_f64,
-    prompt_cache_key, reported_billing, subtract_tokens, sum_tokens, tool_call_from_json_text,
-    tool_result_text, wrapped_system_update,
+    prompt_cache_key, subtract_tokens, sum_tokens, tool_call_from_json_text, tool_result_text,
+    wrapped_system_update,
 };
 use crate::protocols::shared::{places_markers, request_ttl};
 use crate::schema::events::{
     EventStream, FinishEvent, RawEvent, ReasoningDeltaEvent, ReasoningEndEvent,
     ReasoningStartEvent, StreamEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
-    ToolInputDeltaEvent, ToolInputEndEvent, ToolInputStartEvent, Usage,
+    ToolInputDeltaEvent, ToolInputEndEvent, ToolInputStartEvent, Usage, UsageCost, UsageCostSource,
 };
 use crate::schema::finish::{FinishDetails, FinishReason};
 use crate::schema::media::MediaAsset;
@@ -44,41 +48,17 @@ use crate::transport::sse::{SseOptions, SseStream};
 const ADAPTER: &str = "openai-chat";
 const RESERVED_REASONING_FIELDS: &[&str] = &["role", "content", "refusal", "tool_calls"];
 
-pub const NATIVE_KEYS: &[&str] = &[
-    "store",
-    "metadata",
-    "safetyIdentifier",
-    "streamOptions",
-    "topLogprobs",
-    "reasoningEffort",
-    "reasoningSummary",
-    "include",
-    "textVerbosity",
-    "serviceTier",
-    "truncation",
-    "allowedTools",
-    "maxToolCalls",
-    "parallelToolCalls",
-    "contextManagement",
-    "reasoningMode",
-    "reasoningContext",
-];
-
 /// Hook transforming a lowered assistant message JSON object for a Chat dialect.
 pub type AssistantTransform<'a> =
     &'a dyn Fn(&AssistantMessage, Map<String, Value>) -> Map<String, Value>;
-
-/// Optional protocol-level overrides when composing OpenAI Chat from dialect protocols.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct EncodeOptions {
-    pub(crate) explicit_cache: Option<ExplicitCacheCapability>,
-}
 
 /// Optional per-dialect lowering hooks used by providers built on OpenAI Chat
 /// (OpenRouter, DigitalOcean, Venice, Groq).
 #[derive(Default)]
 pub struct LoweringHooks<'a> {
+    pub audio_data_url: bool,
     pub enable_cache_control: bool,
+    pub replay_reasoning_details: bool,
     pub explicit_cache: Option<ExplicitCacheCapability>,
     pub assistant_transform: Option<AssistantTransform<'a>>,
 }
@@ -92,25 +72,18 @@ pub fn api() -> Api {
 }
 
 /// Encode a canonical [`Request`] into an OpenAI Chat Completions JSON body.
+#[cfg(any(feature = "minimax", feature = "moonshot", feature = "zai"))]
 pub(crate) fn encode_request(request: &Request) -> Result<Map<String, Value>> {
     encode_request_with_hooks(request, &LoweringHooks::default())
 }
 
-/// Encode a canonical [`Request`] with dialect-specific [`EncodeOptions`].
-pub(crate) fn encode_request_with(
-    request: &Request,
-    options: EncodeOptions,
-) -> Result<Map<String, Value>> {
-    encode_request_with_hooks(
-        request,
-        &LoweringHooks {
-            explicit_cache: options.explicit_cache,
-            ..LoweringHooks::default()
-        },
-    )
-}
-
 /// Decode an OpenAI Chat SSE stream using the shared [`ParserState`].
+#[cfg(any(
+    feature = "alibaba",
+    feature = "minimax",
+    feature = "moonshot",
+    feature = "zai"
+))]
 pub(crate) fn decode_stream(request: &Request, response: ExecutedResponse) -> EventStream {
     decode_chat_stream(request, response)
 }
@@ -133,30 +106,26 @@ pub fn encode_request_with_hooks(
         let mut with_cap = request.clone();
         let mut caps = with_cap.model.capabilities().clone();
         caps.explicit_cache = Some(explicit.clone());
-        with_cap.model = with_cap.model.with_capabilities(caps);
+        with_cap.model = with_cap.model.with_capabilities_internal(caps);
         owned_request = apply_cache_policy(with_cap);
         &owned_request
     } else {
         request
     };
 
-    let sanitizer = request.model.compatibility().sanitizer;
-    let definitions: Vec<ToolDefinition> = flatten_tools(&request.tools)
-        .into_iter()
-        .map(|t| sanitize_tool_definition(&t, sanitizer, request.model.id()))
-        .collect();
-    let provider = request.model.provider();
-    let base_url = request.model.base_url();
+    let definitions = flatten_tools(&request.tools);
+    let provider = request.model.provider().to_ascii_lowercase();
+    let base_url = request.model.base_url().unwrap_or("").to_ascii_lowercase();
     let max_tokens_field = request
         .model
         .compatibility()
         .max_tokens_field
-        .unwrap_or_else(|| detect_max_tokens_field(provider, base_url));
+        .unwrap_or_else(|| detect_max_tokens_field(&provider, &base_url));
     let supports_store = request
         .model
         .capabilities()
         .store
-        .unwrap_or_else(|| detect_supports_store(provider, base_url));
+        .unwrap_or_else(|| detect_supports_store(&provider, &base_url));
     let supports_strict_mode = request
         .model
         .capabilities()
@@ -169,12 +138,12 @@ pub fn encode_request_with_hooks(
                 .as_ref()
                 .and_then(|t| t.strict)
         })
-        .unwrap_or_else(|| detect_supports_strict_mode(provider, base_url));
+        .unwrap_or_else(|| detect_supports_strict_mode(&provider, &base_url));
     let zai_tool_stream = request
         .model
         .compatibility()
         .zai_tool_stream
-        .unwrap_or_else(|| detect_zai_tool_stream(provider, base_url, request.model.id()));
+        .unwrap_or_else(|| detect_zai_tool_stream(&provider, &base_url, request.model.id()));
 
     let has_history = has_tool_history(&request.messages);
     let has_active_tools = !definitions.is_empty();
@@ -190,11 +159,14 @@ pub fn encode_request_with_hooks(
         metadata_key,
         &custom_tools,
         cache_budget.as_mut(),
-        hooks.assistant_transform,
+        hooks,
     )?;
 
     let mut body = Map::new();
-    body.insert("model".into(), Value::String(request.model.id().to_owned()));
+    body.insert(
+        "model".into(),
+        Value::String(request.model.id().as_str().to_owned()),
+    );
     body.insert("messages".into(), Value::Array(messages));
 
     if !definitions.is_empty() {
@@ -265,6 +237,12 @@ pub fn encode_request_with_hooks(
     Ok(body)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodePhase {
+    Reading,
+    Done,
+}
+
 /// Decode an OpenAI Chat SSE stream using the shared [`ParserState`].
 pub fn decode_chat_stream(request: &Request, response: ExecutedResponse) -> EventStream {
     let include_raw = request.include_raw;
@@ -282,75 +260,76 @@ pub fn decode_chat_stream(request: &Request, response: ExecutedResponse) -> Even
             sse,
             state,
             VecDeque::<StreamEvent>::new(),
-            false,
+            DecodePhase::Reading,
             include_raw,
         ),
-        |(mut sse, mut state, mut pending, mut finished, include_raw)| async move {
+        |(mut sse, mut state, mut pending, mut phase, include_raw)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((Ok(ev), (sse, state, pending, finished, include_raw)));
+                    return Some((Ok(ev), (sse, state, pending, phase, include_raw)));
                 }
-                if finished {
+                if phase == DecodePhase::Done {
                     return None;
                 }
                 match sse.next().await {
                     Some(Ok(frame)) => {
                         if frame.data == "[DONE]" {
-                            finished = true;
+                            phase = DecodePhase::Done;
                             match state.finalize() {
                                 Ok(events) => pending.extend(events),
                                 Err(err) => {
                                     return Some((
                                         Err(err),
-                                        (sse, state, pending, finished, include_raw),
+                                        (sse, state, pending, phase, include_raw),
                                     ));
                                 }
                             }
                             continue;
                         }
-                        let raw_json: Value = match serde_json::from_str(&frame.data) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                finished = true;
-                                return Some((
-                                    Err(AiError::invalid_output(
-                                        ADAPTER,
-                                        format!("Invalid JSON in OpenAI Chat SSE chunk: {err}"),
-                                        Some(frame.data),
-                                    )),
-                                    (sse, state, pending, finished, include_raw),
-                                ));
-                            }
-                        };
                         if include_raw {
-                            pending.push_back(StreamEvent::Raw(RawEvent {
-                                data: raw_json.clone(),
-                            }));
-                        }
-                        match state.step(&raw_json, &frame.data) {
-                            Ok(events) => pending.extend(events),
-                            Err(err) => {
-                                finished = true;
-                                return Some((
-                                    Err(err),
-                                    (sse, state, pending, finished, include_raw),
-                                ));
+                            let raw_json: Value = match serde_json::from_str(&frame.data) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    phase = DecodePhase::Done;
+                                    return Some((
+                                        Err(AiError::invalid_output(
+                                            ADAPTER,
+                                            format!("Invalid JSON in OpenAI Chat SSE chunk: {err}"),
+                                            Some(frame.data),
+                                        )),
+                                        (sse, state, pending, phase, include_raw),
+                                    ));
+                                }
+                            };
+                            match state.step(&raw_json, &frame.data) {
+                                Ok(events) => {
+                                    pending
+                                        .push_back(StreamEvent::Raw(RawEvent { data: raw_json }));
+                                    pending.extend(events);
+                                }
+                                Err(err) => {
+                                    phase = DecodePhase::Done;
+                                    return Some((
+                                        Err(err),
+                                        (sse, state, pending, phase, include_raw),
+                                    ));
+                                }
                             }
+                        } else if let Err(err) = state.step_str_into(&frame.data, &mut pending) {
+                            phase = DecodePhase::Done;
+                            return Some((Err(err), (sse, state, pending, phase, include_raw)));
                         }
                     }
                     Some(Err(err)) => {
-                        finished = true;
-                        return Some((Err(err), (sse, state, pending, finished, include_raw)));
+                        phase = DecodePhase::Done;
+                        return Some((Err(err), (sse, state, pending, phase, include_raw)));
                     }
                     None => {
-                        finished = true;
+                        phase = DecodePhase::Done;
                         match state.finalize() {
                             Ok(events) => pending.extend(events),
                             Err(err) => {
-                                return Some((
-                                    Err(err),
-                                    (sse, state, pending, finished, include_raw),
-                                ));
+                                return Some((Err(err), (sse, state, pending, phase, include_raw)));
                             }
                         }
                     }
@@ -371,10 +350,6 @@ impl LanguageProtocol for OpenAiChatProtocol {
         "/chat/completions"
     }
 
-    fn native_keys(&self) -> &'static [&'static str] {
-        NATIVE_KEYS
-    }
-
     fn encode_request(&self, request: &Request) -> Result<Map<String, Value>> {
         encode_request_with_hooks(request, &LoweringHooks::default())
     }
@@ -384,11 +359,9 @@ impl LanguageProtocol for OpenAiChatProtocol {
     }
 }
 
-fn detect_max_tokens_field(provider: &str, base_url: Option<&str>) -> MaxTokensField {
-    let p = provider.to_ascii_lowercase();
-    let url = base_url.unwrap_or("").to_ascii_lowercase();
+fn detect_max_tokens_field(provider: &str, url: &str) -> MaxTokensField {
     if matches!(
-        p.as_str(),
+        provider,
         "deepseek"
             | "moonshotai"
             | "togetherai"
@@ -417,32 +390,29 @@ fn detect_max_tokens_field(provider: &str, base_url: Option<&str>) -> MaxTokensF
     MaxTokensField::MaxCompletionTokens
 }
 
-fn detect_supports_store(provider: &str, base_url: Option<&str>) -> bool {
-    let p = provider.to_ascii_lowercase();
-    let url = base_url.unwrap_or("").to_ascii_lowercase();
-    p == "openai"
-        || p == "azure"
+fn detect_supports_store(provider: &str, url: &str) -> bool {
+    provider == "openai"
+        || provider == "azure"
         || url.contains("api.openai.com")
         || url.contains(".openai.azure.com")
         || url.contains(".cognitiveservices.azure.com")
         || url.contains(".services.ai.azure.com")
 }
 
-fn detect_supports_strict_mode(provider: &str, base_url: Option<&str>) -> bool {
-    let p = provider.to_ascii_lowercase();
-    let url = base_url.unwrap_or("").to_ascii_lowercase();
-    let is_moonshot = p == "moonshotai" || p == "moonshotai-cn" || url.contains("api.moonshot.");
-    let is_together = p == "togetherai" || p == "together" || url.contains("api.together.");
-    let is_cf_gateway = p == "cloudflare-ai-gateway" || url.contains("gateway.ai.cloudflare.com");
-    let is_nvidia = p == "nvidia" || url.contains("integrate.api.nvidia.com");
+fn detect_supports_strict_mode(provider: &str, url: &str) -> bool {
+    let is_moonshot =
+        provider == "moonshotai" || provider == "moonshotai-cn" || url.contains("api.moonshot.");
+    let is_together =
+        provider == "togetherai" || provider == "together" || url.contains("api.together.");
+    let is_cf_gateway =
+        provider == "cloudflare-ai-gateway" || url.contains("gateway.ai.cloudflare.com");
+    let is_nvidia = provider == "nvidia" || url.contains("integrate.api.nvidia.com");
     !is_moonshot && !is_together && !is_cf_gateway && !is_nvidia
 }
 
-fn detect_zai_tool_stream(provider: &str, base_url: Option<&str>, model_id: &str) -> bool {
-    let p = provider.to_ascii_lowercase();
-    let url = base_url.unwrap_or("").to_ascii_lowercase();
+fn detect_zai_tool_stream(provider: &str, url: &str, model_id: &str) -> bool {
     let is_zai = matches!(
-        p.as_str(),
+        provider,
         "zai" | "zai-coding-plan" | "zhipuai" | "zhipuai-coding-plan"
     ) || url.contains("api.z.ai")
         || url.contains("open.bigmodel.cn");
@@ -499,10 +469,7 @@ fn lower_tool(
             "description".into(),
             Value::String(tool.description.clone()),
         );
-        function.insert(
-            "parameters".into(),
-            Value::Object(tool.input_schema.clone()),
-        );
+        function.insert("parameters".into(), tool.input_schema.clone());
         if supports_strict_mode {
             function.insert("strict".into(), Value::Bool(false));
         }
@@ -550,7 +517,7 @@ fn lower_native_options(
         body.insert("prompt_cache_key".into(), Value::String(key));
     }
     if !places_markers(request) {
-        apply_openai_request_ttl(request_ttl(request), body);
+        apply_openai_request_ttl(request_ttl(request).as_deref(), body);
     }
     if let Some(effort) = native.get("reasoningEffort").and_then(Value::as_str) {
         body.insert("reasoning_effort".into(), Value::String(effort.to_owned()));
@@ -569,7 +536,7 @@ fn lower_native_options(
                 request
                     .tool_choice
                     .as_ref()
-                    .and_then(|c| c.disable_parallel_tool_use().map(|d| !d))
+                    .and_then(|c| c.parallel_tool_use_disabled().map(|d| !d))
             });
         if let Some(p) = parallel {
             body.insert("parallel_tool_calls".into(), Value::Bool(p));
@@ -588,7 +555,7 @@ fn lower_messages(
     metadata_key: &str,
     custom_tools: &BTreeMap<String, CustomToolSpec>,
     mut cache_budget: Option<&mut CacheControlBudget>,
-    assistant_transform: Option<AssistantTransform<'_>>,
+    hooks: &LoweringHooks<'_>,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     if !request.system.is_empty() {
@@ -675,7 +642,11 @@ fn lower_messages(
         .require_assistant_after_tool
         .unwrap_or(is_mistral);
 
+    let native_mid_turn_system = request.model.capabilities().system_updates == Some(true);
+
     let mut pending_attachments: Vec<Value> = Vec::new();
+    let mut pending_tool_calls: HashSet<String> = HashSet::new();
+    let mut pending_system_updates: Vec<Value> = Vec::new();
     let bridge_tools = |msgs: &mut Vec<Value>| {
         if require_assistant_after_tool
             && msgs
@@ -695,13 +666,63 @@ fn lower_messages(
         let parts = std::mem::take(pending);
         msgs.push(json!({ "role": "user", "content": parts }));
     };
+    let flush_system_updates =
+        |msgs: &mut Vec<Value>, attachments: &mut Vec<Value>, sys_updates: &mut Vec<Value>| {
+            if sys_updates.is_empty() {
+                return;
+            }
+            flush_attachments(msgs, attachments);
+            bridge_tools(msgs);
+            msgs.append(sys_updates);
+        };
 
     for message in &request.messages {
+        if !matches!(message, Message::Tool(_) | Message::System(_)) {
+            pending_tool_calls.clear();
+            flush_system_updates(
+                &mut out,
+                &mut pending_attachments,
+                &mut pending_system_updates,
+            );
+        }
         if matches!(message, Message::User(_)) {
             bridge_tools(&mut out);
         }
         match message {
             Message::System(sys) => {
+                if native_mid_turn_system {
+                    let has_cache = sys.content.iter().any(|p| p.cache.is_some());
+                    let lowered = if has_cache && cache_budget.is_some() {
+                        let parts: Vec<Value> = sys
+                            .content
+                            .iter()
+                            .map(|p| {
+                                let mut obj = Map::new();
+                                obj.insert("type".into(), Value::String("text".into()));
+                                obj.insert("text".into(), Value::String(p.text.clone()));
+                                if let Some(cc) = cache_budget
+                                    .as_deref_mut()
+                                    .and_then(|b| b.take(p.cache.as_ref()))
+                                {
+                                    obj.insert("cache_control".into(), cc);
+                                }
+                                Value::Object(obj)
+                            })
+                            .collect();
+                        json!({ "role": "system", "content": parts })
+                    } else {
+                        let text = join_text(sys.content.iter().map(|p| p.text.as_str()));
+                        json!({ "role": "system", "content": text })
+                    };
+                    if !pending_tool_calls.is_empty() {
+                        pending_system_updates.push(lowered);
+                    } else {
+                        flush_attachments(&mut out, &mut pending_attachments);
+                        bridge_tools(&mut out);
+                        out.push(lowered);
+                    }
+                    continue;
+                }
                 let part = wrapped_system_update(sys);
                 let cache_ctrl = cache_budget
                     .as_deref_mut()
@@ -790,7 +811,7 @@ fn lower_messages(
                         }
                         UserContentPart::Media(m) => {
                             all_plain_text = false;
-                            parts.push(lower_media_part(m)?);
+                            parts.push(lower_media_part(m, hooks)?);
                         }
                     }
                 }
@@ -838,6 +859,7 @@ fn lower_messages(
                         }
                         AssistantContentPart::Reasoning(r) => reasoning_parts.push(r),
                         AssistantContentPart::ToolCall(call) => {
+                            pending_tool_calls.insert(call.id.clone());
                             tool_calls.push(lower_tool_call(
                                 call,
                                 metadata_key,
@@ -930,13 +952,13 @@ fn lower_messages(
                 if !tool_calls.is_empty() {
                     obj.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
-                if replays_structured {
-                    if let Some(details_vec) = details {
-                        obj.insert("reasoning_details".into(), Value::Array(details_vec));
-                    }
-                    if let Some(op) = opaque {
-                        obj.insert("reasoning_opaque".into(), Value::String(op));
-                    }
+                if (replays_structured || hooks.replay_reasoning_details)
+                    && let Some(details_vec) = details
+                {
+                    obj.insert("reasoning_details".into(), Value::Array(details_vec));
+                }
+                if replays_structured && let Some(op) = opaque {
+                    obj.insert("reasoning_opaque".into(), Value::String(op));
                 }
                 if let (Some(f), Some(txt)) = (field, scalar_reasoning)
                     && f != "reasoning_details"
@@ -944,7 +966,7 @@ fn lower_messages(
                     obj.insert(f.to_owned(), Value::String(txt));
                 }
 
-                let final_obj = match assistant_transform {
+                let final_obj = match hooks.assistant_transform {
                     Some(transform) => transform(assistant, obj),
                     None => obj,
                 };
@@ -952,17 +974,31 @@ fn lower_messages(
             }
             Message::Tool(tool_msg) => {
                 for part in &tool_msg.content {
+                    pending_tool_calls.remove(&part.id);
                     lower_tool_result(
                         part,
                         &normalize_id,
                         cache_budget.as_deref_mut(),
                         &mut out,
                         &mut pending_attachments,
+                        hooks,
                     )?;
+                }
+                if pending_tool_calls.is_empty() {
+                    flush_system_updates(
+                        &mut out,
+                        &mut pending_attachments,
+                        &mut pending_system_updates,
+                    );
                 }
             }
         }
     }
+    flush_system_updates(
+        &mut out,
+        &mut pending_attachments,
+        &mut pending_system_updates,
+    );
     flush_attachments(&mut out, &mut pending_attachments);
     Ok(out)
 }
@@ -1031,6 +1067,7 @@ fn lower_tool_result(
     cache_budget: Option<&mut CacheControlBudget>,
     out: &mut Vec<Value>,
     attachments: &mut Vec<Value>,
+    hooks: &LoweringHooks<'_>,
 ) -> Result<()> {
     let id = normalize_id(&part.id);
     let cache_ctrl = cache_budget.and_then(|b| b.take(part.cache.as_ref()));
@@ -1056,7 +1093,15 @@ fn lower_tool_result(
                         {
                             let mut mp = MediaPart::new(asset);
                             mp.filename = filename.clone();
-                            attachments.push(lower_media_part(&mp)?);
+                            let lowered = lower_media_part(&mp, hooks)?;
+                            // Image, video, and audio parts have no wire filename field, so label
+                            // hoisted attachments with their name; PDFs already carry file.filename.
+                            if let Some(name) = filename.as_deref().filter(|n| !n.is_empty())
+                                && lowered.get("type").and_then(Value::as_str) != Some("file")
+                            {
+                                attachments.push(json!({ "type": "text", "text": name }));
+                            }
+                            attachments.push(lowered);
                         }
                     }
                 }
@@ -1067,8 +1112,29 @@ fn lower_tool_result(
     Ok(())
 }
 
-fn lower_media_part(part: &MediaPart) -> Result<Value> {
+fn lower_media_part(part: &MediaPart, hooks: &LoweringHooks<'_>) -> Result<Value> {
     let mime = part.media.media_type.to_ascii_lowercase();
+    if let Some(subtype) = mime.strip_prefix("audio/") {
+        let media = part.media.inline().ok_or_else(|| {
+            AiError::invalid_request(
+                "OpenAI Chat requires inline media (bytes or base64); url/ref sources must be materialized first",
+            )
+        })?;
+        let subtype = subtype.split(';').next().unwrap_or_default().trim();
+        let format = match subtype.strip_prefix("x-").unwrap_or(subtype) {
+            "mpeg" => "mp3",
+            "wave" | "vnd.wave" => "wav",
+            other => other,
+        };
+        let data = if hooks.audio_data_url {
+            media.data_url
+        } else {
+            media.base64
+        };
+        return Ok(
+            json!({ "type": "input_audio", "input_audio": { "data": data, "format": format } }),
+        );
+    }
     if mime == "application/pdf" {
         let data_url = part.media.inline_base64().map(|b64| format!("data:{mime};base64,{b64}")).ok_or_else(|| {
             AiError::invalid_request(
@@ -1349,6 +1415,609 @@ fn detail_text(details: &[Value], hide_kimi_summary: bool) -> Option<String> {
 }
 
 // =============================================================================
+// Borrowed Wire Chunk Deserialization (Zero-Copy Fast Path)
+// =============================================================================
+
+/// Generates fallback `Visitor` methods that skip unexpected JSON types and return `$none`.
+macro_rules! ignore_other_json {
+    (@common $none:expr) => {
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+    };
+    (@nums $none:expr) => {
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+    };
+    (@str $none:expr) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+    };
+    (@seq $none:expr) => {
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($none)
+        }
+    };
+    (@map $none:expr) => {
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($none)
+        }
+    };
+    (except_str => $none:expr) => {
+        ignore_other_json!(@common $none);
+        ignore_other_json!(@nums $none);
+        ignore_other_json!(@seq $none);
+        ignore_other_json!(@map $none);
+    };
+    (except_int => $none:expr) => {
+        ignore_other_json!(@common $none);
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok($none)
+        }
+        ignore_other_json!(@str $none);
+        ignore_other_json!(@seq $none);
+        ignore_other_json!(@map $none);
+    };
+    (except_num => $none:expr) => {
+        ignore_other_json!(@common $none);
+        ignore_other_json!(@str $none);
+        ignore_other_json!(@seq $none);
+        ignore_other_json!(@map $none);
+    };
+    (except_seq => $none:expr) => {
+        ignore_other_json!(@common $none);
+        ignore_other_json!(@nums $none);
+        ignore_other_json!(@str $none);
+        ignore_other_json!(@map $none);
+    };
+    (except_map => $none:expr) => {
+        ignore_other_json!(@common $none);
+        ignore_other_json!(@nums $none);
+        ignore_other_json!(@str $none);
+        ignore_other_json!(@seq $none);
+    };
+}
+
+/// Borrows unescaped JSON object keys directly from the input slice (`Cow::deserialize`
+/// in `serde` always allocates `Cow::Owned`).
+struct BorrowedKey<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct LossyStr<'a>(Option<Cow<'a, str>>);
+
+impl<'de> Deserialize<'de> for LossyStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct LossyStrVisitor;
+        impl<'de> Visitor<'de> for LossyStrVisitor {
+            type Value = LossyStr<'de>;
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(LossyStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LossyStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(LossyStr(Some(Cow::Owned(v))))
+            }
+            ignore_other_json!(except_str => LossyStr(None));
+        }
+        deserializer.deserialize_any(LossyStrVisitor)
+    }
+}
+
+struct LossyUsize(Option<usize>);
+
+impl<'de> Deserialize<'de> for LossyUsize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct LossyUsizeVisitor;
+        impl<'de> Visitor<'de> for LossyUsizeVisitor {
+            type Value = LossyUsize;
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LossyUsize(Some(v as usize)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LossyUsize(usize::try_from(v).ok()))
+            }
+            ignore_other_json!(except_int => LossyUsize(None));
+        }
+        deserializer.deserialize_any(LossyUsizeVisitor)
+    }
+}
+
+struct LossyF64(Option<f64>);
+
+impl<'de> Deserialize<'de> for LossyF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct LossyF64Visitor;
+        impl<'de> Visitor<'de> for LossyF64Visitor {
+            type Value = LossyF64;
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(LossyF64(Some(v)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LossyF64(Some(v as f64)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LossyF64(Some(v as f64)))
+            }
+            ignore_other_json!(except_num => LossyF64(None));
+        }
+        deserializer.deserialize_any(LossyF64Visitor)
+    }
+}
+
+struct LossyUsageMap(Option<Map<String, Value>>);
+
+impl<'de> Deserialize<'de> for LossyUsageMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let val = Value::deserialize(deserializer)?;
+        Ok(LossyUsageMap(match val {
+            Value::Object(map) => Some(map),
+            _ => None,
+        }))
+    }
+}
+
+struct LossyCopilotNano(Option<f64>);
+
+impl<'de> Deserialize<'de> for LossyCopilotNano {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct CopilotVisitor;
+        impl<'de> Visitor<'de> for CopilotVisitor {
+            type Value = LossyCopilotNano;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut total_nano_aiu = None;
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.0 == "total_nano_aiu" {
+                        total_nano_aiu = map.next_value::<LossyF64>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LossyCopilotNano(total_nano_aiu))
+            }
+            ignore_other_json!(except_map => LossyCopilotNano(None));
+        }
+        deserializer.deserialize_any(CopilotVisitor)
+    }
+}
+
+#[derive(Default)]
+struct WireToolFunction<'a> {
+    name: Option<Cow<'a, str>>,
+    arguments: Option<Cow<'a, str>>,
+}
+
+struct LossyToolFunction<'a>(Option<WireToolFunction<'a>>);
+
+impl<'de> Deserialize<'de> for LossyToolFunction<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FnVisitor;
+        impl<'de> Visitor<'de> for FnVisitor {
+            type Value = LossyToolFunction<'de>;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireToolFunction::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "name" => out.name = map.next_value::<LossyStr<'de>>()?.0,
+                        "arguments" => out.arguments = map.next_value::<LossyStr<'de>>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LossyToolFunction(Some(out)))
+            }
+            ignore_other_json!(except_map => LossyToolFunction(None));
+        }
+        deserializer.deserialize_any(FnVisitor)
+    }
+}
+
+#[derive(Default)]
+struct WireToolCustom<'a> {
+    name: Option<Cow<'a, str>>,
+    input: Option<Cow<'a, str>>,
+}
+
+struct LossyToolCustom<'a>(Option<WireToolCustom<'a>>);
+
+impl<'de> Deserialize<'de> for LossyToolCustom<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct CustomVisitor;
+        impl<'de> Visitor<'de> for CustomVisitor {
+            type Value = LossyToolCustom<'de>;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireToolCustom::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "name" => out.name = map.next_value::<LossyStr<'de>>()?.0,
+                        "input" => out.input = map.next_value::<LossyStr<'de>>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LossyToolCustom(Some(out)))
+            }
+            ignore_other_json!(except_map => LossyToolCustom(None));
+        }
+        deserializer.deserialize_any(CustomVisitor)
+    }
+}
+
+#[derive(Default)]
+struct WireToolCallDelta<'a> {
+    index: Option<usize>,
+    id: Option<Cow<'a, str>>,
+    function: Option<WireToolFunction<'a>>,
+    custom: Option<WireToolCustom<'a>>,
+    extra_content: Option<Value>,
+}
+
+struct LossyToolCallItem<'a>(Option<WireToolCallDelta<'a>>);
+
+impl<'de> Deserialize<'de> for LossyToolCallItem<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ItemVisitor;
+        impl<'de> Visitor<'de> for ItemVisitor {
+            type Value = LossyToolCallItem<'de>;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireToolCallDelta::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "index" => out.index = map.next_value::<LossyUsize>()?.0,
+                        "id" => out.id = map.next_value::<LossyStr<'de>>()?.0,
+                        "function" => out.function = map.next_value::<LossyToolFunction<'de>>()?.0,
+                        "custom" => out.custom = map.next_value::<LossyToolCustom<'de>>()?.0,
+                        "extra_content" => {
+                            let val = map.next_value::<Value>()?;
+                            if is_valid_extra_content(&val) {
+                                out.extra_content = Some(val);
+                            }
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LossyToolCallItem(Some(out)))
+            }
+            ignore_other_json!(except_map => LossyToolCallItem(None));
+        }
+        deserializer.deserialize_any(ItemVisitor)
+    }
+}
+
+struct LossyToolCalls<'a>(Option<Vec<Option<WireToolCallDelta<'a>>>>);
+
+impl<'de> Deserialize<'de> for LossyToolCalls<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct SeqVisitor;
+        impl<'de> Visitor<'de> for SeqVisitor {
+            type Value = LossyToolCalls<'de>;
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<LossyToolCallItem<'de>>()? {
+                    out.push(item.0);
+                }
+                Ok(LossyToolCalls(Some(out)))
+            }
+            ignore_other_json!(except_seq => LossyToolCalls(None));
+        }
+        deserializer.deserialize_any(SeqVisitor)
+    }
+}
+
+struct LossyReasoningDetails(Option<Vec<Value>>);
+
+impl<'de> Deserialize<'de> for LossyReasoningDetails {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let val = Value::deserialize(deserializer)?;
+        Ok(LossyReasoningDetails(match val {
+            Value::Array(arr) => Some(arr.into_iter().filter(is_known_reasoning_detail).collect()),
+            _ => None,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct WireDelta<'a> {
+    content: Option<Cow<'a, str>>,
+    refusal: Option<Cow<'a, str>>,
+    configured_reasoning: Option<Cow<'a, str>>,
+    reasoning_content: Option<Cow<'a, str>>,
+    reasoning: Option<Cow<'a, str>>,
+    reasoning_text: Option<Cow<'a, str>>,
+    reasoning_details: Option<Vec<Value>>,
+    reasoning_opaque: Option<Cow<'a, str>>,
+    tool_calls: Option<Vec<Option<WireToolCallDelta<'a>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct WireDeltaSeed<'c> {
+    configured_reasoning_field: Option<&'c str>,
+}
+
+impl<'de, 'c> DeserializeSeed<'de> for WireDeltaSeed<'c> {
+    type Value = Option<WireDelta<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct DeltaVisitor<'c> {
+            configured: Option<&'c str>,
+        }
+        impl<'de, 'c> Visitor<'de> for DeltaVisitor<'c> {
+            type Value = Option<WireDelta<'de>>;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireDelta::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "content" => out.content = map.next_value::<LossyStr<'de>>()?.0,
+                        "refusal" => out.refusal = map.next_value::<LossyStr<'de>>()?.0,
+                        "reasoning_content" => {
+                            out.reasoning_content = map.next_value::<LossyStr<'de>>()?.0;
+                        }
+                        "reasoning" => out.reasoning = map.next_value::<LossyStr<'de>>()?.0,
+                        "reasoning_text" => {
+                            out.reasoning_text = map.next_value::<LossyStr<'de>>()?.0;
+                        }
+                        "reasoning_details" => {
+                            out.reasoning_details = map.next_value::<LossyReasoningDetails>()?.0;
+                        }
+                        "reasoning_opaque" => {
+                            out.reasoning_opaque = map.next_value::<LossyStr<'de>>()?.0;
+                        }
+                        "tool_calls" => out.tool_calls = map.next_value::<LossyToolCalls<'de>>()?.0,
+                        other if self.configured == Some(other) => {
+                            out.configured_reasoning = map.next_value::<LossyStr<'de>>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+            ignore_other_json!(except_map => None);
+        }
+        deserializer.deserialize_any(DeltaVisitor {
+            configured: self.configured_reasoning_field,
+        })
+    }
+}
+
+#[derive(Default)]
+struct WireChoice<'a> {
+    finish_reason: Option<Cow<'a, str>>,
+    native_finish_reason: Option<Cow<'a, str>>,
+    usage: Option<Map<String, Value>>,
+    delta: Option<WireDelta<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct WireChoiceSeed<'c> {
+    configured_reasoning_field: Option<&'c str>,
+}
+
+impl<'de, 'c> DeserializeSeed<'de> for WireChoiceSeed<'c> {
+    type Value = Option<WireChoice<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct ChoiceVisitor<'c> {
+            configured: Option<&'c str>,
+        }
+        impl<'de, 'c> Visitor<'de> for ChoiceVisitor<'c> {
+            type Value = Option<WireChoice<'de>>;
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireChoice::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "finish_reason" => out.finish_reason = map.next_value::<LossyStr<'de>>()?.0,
+                        "native_finish_reason" => {
+                            out.native_finish_reason = map.next_value::<LossyStr<'de>>()?.0;
+                        }
+                        "usage" => out.usage = map.next_value::<LossyUsageMap>()?.0,
+                        "delta" => {
+                            out.delta = map.next_value_seed(WireDeltaSeed {
+                                configured_reasoning_field: self.configured,
+                            })?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(out))
+            }
+            ignore_other_json!(except_map => None);
+        }
+        deserializer.deserialize_any(ChoiceVisitor {
+            configured: self.configured_reasoning_field,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FirstChoiceSeed<'c> {
+    configured_reasoning_field: Option<&'c str>,
+}
+
+impl<'de, 'c> DeserializeSeed<'de> for FirstChoiceSeed<'c> {
+    type Value = Option<WireChoice<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct ChoicesVisitor<'c> {
+            configured: Option<&'c str>,
+        }
+        impl<'de, 'c> Visitor<'de> for ChoicesVisitor<'c> {
+            type Value = Option<WireChoice<'de>>;
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let first = seq
+                    .next_element_seed(WireChoiceSeed {
+                        configured_reasoning_field: self.configured,
+                    })?
+                    .flatten();
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(first)
+            }
+            ignore_other_json!(except_seq => None);
+        }
+        deserializer.deserialize_any(ChoicesVisitor {
+            configured: self.configured_reasoning_field,
+        })
+    }
+}
+
+#[derive(Default)]
+struct WireChatChunk<'a> {
+    error: Option<Value>,
+    usage: Option<Map<String, Value>>,
+    copilot_nano_aiu: Option<f64>,
+    first_choice: Option<WireChoice<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct WireChatChunkSeed<'c> {
+    configured_reasoning_field: Option<&'c str>,
+}
+
+impl<'de, 'c> DeserializeSeed<'de> for WireChatChunkSeed<'c> {
+    type Value = WireChatChunk<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct ChunkVisitor<'c> {
+            configured: Option<&'c str>,
+        }
+        impl<'de, 'c> Visitor<'de> for ChunkVisitor<'c> {
+            type Value = WireChatChunk<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = WireChatChunk::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "error" => {
+                            let val = map.next_value::<Value>()?;
+                            if !val.is_null() {
+                                out.error = Some(val);
+                            }
+                        }
+                        "usage" => out.usage = map.next_value::<LossyUsageMap>()?.0,
+                        "copilot_usage" => {
+                            out.copilot_nano_aiu = map.next_value::<LossyCopilotNano>()?.0;
+                        }
+                        "choices" => {
+                            out.first_choice = map.next_value_seed(FirstChoiceSeed {
+                                configured_reasoning_field: self.configured,
+                            })?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(ChunkVisitor {
+            configured: self.configured_reasoning_field,
+        })
+    }
+}
+
+// =============================================================================
 // Streaming Parser State Machine
 // =============================================================================
 
@@ -1369,30 +2038,67 @@ struct PendingTool {
     extra_content: Option<Value>,
 }
 
+#[derive(Debug)]
+enum ToolSlot {
+    Pending(PendingTool),
+    Active(ActiveTool),
+}
+
+impl ToolSlot {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Pending(p) => p.id.as_deref(),
+            Self::Active(a) => Some(a.id.as_str()),
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Pending(p) => p.name.as_deref(),
+            Self::Active(a) => Some(a.name.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockPhase {
+    Idle,
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPhase {
+    Active,
+    Finalized,
+}
+
 /// Reusable streaming state machine for OpenAI Chat Completions and its dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningTextState {
+    Unseen,
+    Seen,
+}
+
 pub struct ParserState {
     metadata_key: String,
     configured_reasoning_field: Option<String>,
     observed_reasoning_field: Option<String>,
-    reasoning_text_observed: bool,
-    reasoning_details: Vec<Value>,
-    reasoning_details_observed: bool,
+    reasoning_text: ReasoningTextState,
+    reasoning_details: Option<Vec<Value>>,
     reasoning_opaque: Option<String>,
     require_finish_reason: bool,
     custom_tools: BTreeMap<String, CustomToolSpec>,
     custom_calls: BTreeSet<usize>,
-    text_started: bool,
-    text_ended: bool,
-    reasoning_started: bool,
-    reasoning_ended: bool,
-    tools: BTreeMap<usize, ActiveTool>,
-    pending_tools: BTreeMap<usize, PendingTool>,
+    text_phase: BlockPhase,
+    reasoning_phase: BlockPhase,
+    tools: BTreeMap<usize, ToolSlot>,
     finished_tool_events: Vec<StreamEvent>,
     next_tool_index: usize,
     latest_tool_index: Option<usize>,
     usage: Option<Usage>,
     finish: Option<FinishDetails>,
-    finalized: bool,
+    stream_phase: StreamPhase,
 }
 
 impl ParserState {
@@ -1401,9 +2107,8 @@ impl ParserState {
             metadata_key: request.model.metadata_key().to_owned(),
             configured_reasoning_field: request.model.compatibility().reasoning_field.clone(),
             observed_reasoning_field: None,
-            reasoning_text_observed: false,
-            reasoning_details: Vec::new(),
-            reasoning_details_observed: false,
+            reasoning_text: ReasoningTextState::Unseen,
+            reasoning_details: None,
             reasoning_opaque: None,
             require_finish_reason: request
                 .model
@@ -1412,42 +2117,100 @@ impl ParserState {
                 .unwrap_or(true),
             custom_tools: openai_freeform::tools(request),
             custom_calls: BTreeSet::new(),
-            text_started: false,
-            text_ended: false,
-            reasoning_started: false,
-            reasoning_ended: false,
+            text_phase: BlockPhase::Idle,
+            reasoning_phase: BlockPhase::Idle,
             tools: BTreeMap::new(),
-            pending_tools: BTreeMap::new(),
             finished_tool_events: Vec::new(),
             next_tool_index: 0,
             latest_tool_index: None,
             usage: None,
             finish: None,
-            finalized: false,
+            stream_phase: StreamPhase::Active,
         }
     }
 
+    #[cfg(feature = "venice")]
     pub fn latest_tool_index(&self) -> Option<usize> {
         self.latest_tool_index
     }
 
     pub fn tool_id_at(&self, index: usize) -> Option<&str> {
-        self.tools
-            .get(&index)
-            .map(|t| t.id.as_str())
-            .or_else(|| self.pending_tools.get(&index).and_then(|p| p.id.as_deref()))
+        self.tools.get(&index).and_then(ToolSlot::id)
+    }
+
+    pub(crate) fn step_str_into(
+        &mut self,
+        raw_str: &str,
+        out: &mut VecDeque<StreamEvent>,
+    ) -> Result<()> {
+        let first_non_ws = raw_str
+            .bytes()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+        if first_non_ws != Some(b'{') {
+            return match serde_json::from_str::<IgnoredAny>(raw_str) {
+                Ok(_) => Err(AiError::invalid_output(
+                    ADAPTER,
+                    "Failed to decode OpenAI Chat chunk: expected JSON object",
+                    Some(raw_str.to_owned()),
+                )),
+                Err(err) => Err(AiError::invalid_output(
+                    ADAPTER,
+                    format!("Invalid JSON in OpenAI Chat SSE chunk: {err}"),
+                    Some(raw_str.to_owned()),
+                )),
+            };
+        }
+        let configured = self
+            .observed_reasoning_field
+            .as_deref()
+            .or(self.configured_reasoning_field.as_deref());
+        let mut de = serde_json::Deserializer::from_str(raw_str);
+        let chunk = WireChatChunkSeed {
+            configured_reasoning_field: configured,
+        }
+        .deserialize(&mut de)
+        .and_then(|chunk| {
+            de.end()?;
+            Ok(chunk)
+        })
+        .map_err(|err| {
+            AiError::invalid_output(
+                ADAPTER,
+                format!("Invalid JSON in OpenAI Chat SSE chunk: {err}"),
+                Some(raw_str.to_owned()),
+            )
+        })?;
+        self.step_chunk(chunk, raw_str, out)
     }
 
     pub fn step(&mut self, raw: &Value, raw_str: &str) -> Result<Vec<StreamEvent>> {
-        let obj = raw.as_object().ok_or_else(|| {
+        let configured = self
+            .observed_reasoning_field
+            .as_deref()
+            .or(self.configured_reasoning_field.as_deref());
+        let chunk = WireChatChunkSeed {
+            configured_reasoning_field: configured,
+        }
+        .deserialize(raw)
+        .map_err(|_| {
             AiError::invalid_output(
                 ADAPTER,
                 "Failed to decode OpenAI Chat chunk: expected JSON object",
                 Some(raw_str.to_owned()),
             )
         })?;
+        let mut out = VecDeque::new();
+        self.step_chunk(chunk, raw_str, &mut out)?;
+        Ok(out.into_iter().collect())
+    }
 
-        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+    fn step_chunk(
+        &mut self,
+        chunk: WireChatChunk<'_>,
+        raw_str: &str,
+        events: &mut VecDeque<StreamEvent>,
+    ) -> Result<()> {
+        if let Some(err_val) = chunk.error {
             let msg = err_val
                 .as_object()
                 .and_then(|o| o.get("message"))
@@ -1459,78 +2222,57 @@ impl ParserState {
                 .and_then(|o| o.get("code"))
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            return Err(AiError::new(classify_provider_failure(
-                ProviderFailureInput {
-                    message: msg.to_owned(),
-                    status,
-                    raw_body: Some(raw_str.to_owned()),
-                    data: None,
-                    http: None,
-                    retry_after_ms: None,
-                    rate_limit: None,
-                },
-            )));
+            return Err(classify_provider_failure(ProviderFailureInput {
+                message: msg.to_owned(),
+                status,
+                raw_body: Some(raw_str.to_owned()),
+                data: None,
+                http: None,
+                retry_after_ms: None,
+                rate_limit: None,
+            }));
         }
 
-        let choice = obj
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_object);
-
-        if let Some(usage_val) = obj
-            .get("usage")
-            .filter(|v| !v.is_null())
-            .or_else(|| choice.and_then(|c| c.get("usage")).filter(|v| !v.is_null()))
-            && let Some(u) = map_usage(usage_val, &self.metadata_key, raw)
-        {
-            self.usage = Some(u);
+        let mut choice = chunk.first_choice;
+        let usage_map = chunk
+            .usage
+            .or_else(|| choice.as_mut().and_then(|c| c.usage.take()));
+        if let Some(usage_obj) = usage_map {
+            self.usage = Some(map_usage(
+                usage_obj,
+                &self.metadata_key,
+                chunk.copilot_nano_aiu,
+            ));
         }
 
         let Some(choice) = choice else {
-            return Ok(Vec::new());
+            return Ok(());
         };
 
-        let mut events = Vec::new();
         let mut choice_finish: Option<FinishDetails> = None;
 
-        if let Some(raw_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(raw_reason) = choice.finish_reason.as_deref() {
             let mut details = map_finish_reason(raw_reason, raw_str)?;
-            if let Some(native_raw) = choice.get("native_finish_reason").and_then(Value::as_str) {
+            if let Some(native_raw) = choice.native_finish_reason.as_deref() {
                 details = details.with_raw(native_raw);
             }
             choice_finish = Some(details);
         }
 
-        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-            let tool_deltas = delta
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+        if let Some(mut delta) = choice.delta {
+            let tool_deltas = delta.tool_calls.take().unwrap_or_default();
 
             if self.finish.is_some()
-                && tool_deltas.iter().any(|tc| {
-                    let Some(o) = tc.as_object() else {
-                        return false;
-                    };
-                    o.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                        || o.get("function")
-                            .and_then(Value::as_object)
-                            .is_some_and(|f| {
-                                f.get("name")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.is_empty())
-                                    || f.get("arguments")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.is_empty())
-                            })
-                        || o.get("custom")
-                            .and_then(Value::as_object)
-                            .and_then(|c| c.get("input"))
-                            .and_then(Value::as_str)
+                && tool_deltas.iter().flatten().any(|tc| {
+                    tc.id.as_deref().is_some_and(|s| !s.is_empty())
+                        || tc.function.as_ref().is_some_and(|f| {
+                            f.name.as_deref().is_some_and(|s| !s.is_empty())
+                                || f.arguments.as_deref().is_some_and(|s| !s.is_empty())
+                        })
+                        || tc
+                            .custom
+                            .as_ref()
+                            .and_then(|c| c.input.as_deref())
                             .is_some_and(|s| !s.is_empty())
                 })
             {
@@ -1542,112 +2284,93 @@ impl ParserState {
             }
 
             // 1. Reasoning delta & structured reasoning_details
-            let scalar = extract_reasoning_delta(
-                delta,
+            let scalar = match extract_reasoning_delta(
+                &mut delta,
                 self.observed_reasoning_field
                     .as_deref()
                     .or(self.configured_reasoning_field.as_deref()),
-            )
-            .map(|(f, t)| (f.to_owned(), t.to_owned()));
-            if let Some((ref field, _)) = scalar {
-                self.observed_reasoning_field
-                    .get_or_insert_with(|| field.clone());
-                self.reasoning_text_observed = true;
-            }
-            let detail_delta: Option<Vec<Value>> = delta
-                .get("reasoning_details")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|v| is_known_reasoning_detail(v))
-                        .cloned()
-                        .collect()
-                });
+            ) {
+                Some((field, text)) => {
+                    if self.observed_reasoning_field.is_none() {
+                        self.observed_reasoning_field = Some(field.to_owned());
+                    }
+                    self.reasoning_text = ReasoningTextState::Seen;
+                    Some(text)
+                }
+                None => None,
+            };
+            let detail_delta = delta.reasoning_details.take();
             if let Some(ref incoming) = detail_delta {
-                append_reasoning_details(&mut self.reasoning_details, incoming);
-                self.reasoning_details_observed = true;
+                let details = self.reasoning_details.get_or_insert_with(Vec::new);
+                append_reasoning_details(details, incoming);
             }
-            if let Some(op) = delta
-                .get("reasoning_opaque")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                self.reasoning_opaque = Some(op.to_owned());
+            if let Some(op) = delta.reasoning_opaque.filter(|s| !s.is_empty()) {
+                self.reasoning_opaque = Some(op.into_owned());
             }
 
             let reasoning_text = detail_delta
                 .as_deref()
                 .filter(|d| !d.is_empty())
-                .and_then(|d| detail_text(d, self.reasoning_text_observed))
-                .or_else(|| scalar.map(|(_, t)| t));
+                .and_then(|d| detail_text(d, self.reasoning_text == ReasoningTextState::Seen))
+                .or_else(|| scalar.map(Cow::into_owned));
 
-            let has_visible_or_tool = delta
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-                || delta
-                    .get("refusal")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
+            let has_visible_or_tool = delta.content.as_deref().is_some_and(|s| !s.is_empty())
+                || delta.refusal.as_deref().is_some_and(|s| !s.is_empty())
                 || !tool_deltas.is_empty();
 
             if let Some(text) = reasoning_text {
                 let delta_meta = self.reasoning_delta_metadata();
-                if !self.reasoning_started {
-                    self.reasoning_started = true;
-                    events.push(StreamEvent::ReasoningStart(ReasoningStartEvent {
+                if self.reasoning_phase == BlockPhase::Idle {
+                    self.reasoning_phase = BlockPhase::Open;
+                    events.push_back(StreamEvent::ReasoningStart(ReasoningStartEvent {
                         id: "reasoning-0".into(),
                         native: delta_meta.clone(),
                     }));
                 }
-                events.push(StreamEvent::ReasoningDelta(ReasoningDeltaEvent {
+                events.push_back(StreamEvent::ReasoningDelta(ReasoningDeltaEvent {
                     id: "reasoning-0".into(),
                     text,
                     native: delta_meta,
                 }));
-            } else if (self.reasoning_details_observed || self.reasoning_opaque.is_some())
-                && !self.reasoning_started
+            } else if (self.reasoning_details.is_some() || self.reasoning_opaque.is_some())
+                && self.reasoning_phase == BlockPhase::Idle
                 && has_visible_or_tool
             {
-                self.reasoning_started = true;
-                events.push(StreamEvent::ReasoningStart(ReasoningStartEvent {
+                self.reasoning_phase = BlockPhase::Open;
+                events.push_back(StreamEvent::ReasoningStart(ReasoningStartEvent {
                     id: "reasoning-0".into(),
                     native: self.reasoning_delta_metadata(),
                 }));
             }
 
             // 2. Visible text delta
-            if let Some(text) = delta.get("content").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                if !self.text_started {
-                    self.text_started = true;
-                    events.push(StreamEvent::TextStart(TextStartEvent {
+            if let Some(text) = delta.content.filter(|s| !s.is_empty()) {
+                if self.text_phase == BlockPhase::Idle {
+                    self.text_phase = BlockPhase::Open;
+                    events.push_back(StreamEvent::TextStart(TextStartEvent {
                         id: "text-0".into(),
                         native: None,
                     }));
                 }
-                events.push(StreamEvent::TextDelta(TextDeltaEvent {
+                events.push_back(StreamEvent::TextDelta(TextDeltaEvent {
                     id: "text-0".into(),
-                    text: text.to_owned(),
+                    text: text.into_owned(),
                     native: None,
                 }));
             }
 
             // 3. Structured refusal delta -> visible text + content-filter finish
-            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
-                && !refusal.is_empty()
-            {
-                if !self.text_started {
-                    self.text_started = true;
-                    events.push(StreamEvent::TextStart(TextStartEvent {
+            if let Some(refusal) = delta.refusal.filter(|s| !s.is_empty()) {
+                if self.text_phase == BlockPhase::Idle {
+                    self.text_phase = BlockPhase::Open;
+                    events.push_back(StreamEvent::TextStart(TextStartEvent {
                         id: "text-0".into(),
                         native: None,
                     }));
                 }
-                events.push(StreamEvent::TextDelta(TextDeltaEvent {
+                events.push_back(StreamEvent::TextDelta(TextDeltaEvent {
                     id: "text-0".into(),
-                    text: refusal.to_owned(),
+                    text: refusal.into_owned(),
                     native: None,
                 }));
                 choice_finish =
@@ -1655,9 +2378,10 @@ impl ParserState {
             }
 
             // 4. Streaming tool_calls deltas
-            if !tool_deltas.is_empty() {
-                for (position, tc) in tool_deltas.iter().enumerate() {
-                    self.handle_tool_delta(position, tool_deltas.len(), tc, &mut events)?;
+            let batch_len = tool_deltas.len();
+            for (position, tc) in tool_deltas.into_iter().enumerate() {
+                if let Some(tc) = tc {
+                    self.handle_tool_delta(position, batch_len, tc, events)?;
                 }
             }
         }
@@ -1668,7 +2392,11 @@ impl ParserState {
                 FinishReason::ContentFilter | FinishReason::Length
             );
             if !incomplete_tools && self.finish.is_none() {
-                if !self.pending_tools.is_empty() {
+                if self
+                    .tools
+                    .values()
+                    .any(|slot| matches!(slot, ToolSlot::Pending(_)))
+                {
                     return Err(AiError::invalid_output(
                         ADAPTER,
                         "OpenAI Chat tool call delta is missing id or name",
@@ -1685,23 +2413,17 @@ impl ParserState {
             }
         }
 
-        Ok(events)
+        Ok(())
     }
 
     fn handle_tool_delta(
         &mut self,
         position: usize,
         batch_len: usize,
-        tc: &Value,
-        events: &mut Vec<StreamEvent>,
+        tc: WireToolCallDelta<'_>,
+        events: &mut VecDeque<StreamEvent>,
     ) -> Result<()> {
-        let Some(obj) = tc.as_object() else {
-            return Ok(());
-        };
-        let tc_id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
+        let tc_id = tc.id.as_deref().filter(|s| !s.is_empty());
         let matched = self.find_tool_index_by_id(tc_id);
         let fallback = if batch_len > 1 {
             position
@@ -1709,70 +2431,57 @@ impl ParserState {
             self.latest_tool_index.unwrap_or(position)
         };
         let fallback_id = self.tool_id_at(fallback);
-        let index = obj
-            .get("index")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .or(matched)
-            .unwrap_or_else(|| {
-                if let (Some(id), Some(existing)) = (tc_id, fallback_id)
-                    && existing != id
-                {
-                    self.next_tool_index
-                } else {
-                    fallback
-                }
-            });
+        let index = tc.index.or(matched).unwrap_or_else(|| {
+            if let (Some(id), Some(existing)) = (tc_id, fallback_id)
+                && existing != id
+            {
+                self.next_tool_index
+            } else {
+                fallback
+            }
+        });
 
         self.latest_tool_index = Some(index);
         self.next_tool_index = self.next_tool_index.max(index + 1);
 
-        let func = obj.get("function").and_then(Value::as_object);
-        let custom_obj = obj.get("custom").and_then(Value::as_object);
-        let name = func
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str)
+        let name = tc
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                custom_obj
-                    .and_then(|c| c.get("name"))
-                    .and_then(Value::as_str)
+                tc.custom
+                    .as_ref()
+                    .and_then(|c| c.name.as_deref())
                     .filter(|s| !s.is_empty())
             });
         let existing_name = self
             .tools
             .get(&index)
-            .map(|t| t.name.as_str())
-            .or_else(|| {
-                self.pending_tools
-                    .get(&index)
-                    .and_then(|p| p.name.as_deref())
-            })
+            .and_then(ToolSlot::name)
             .or(name)
             .unwrap_or("");
-        let fragment = if let Some(c) = custom_obj {
+        let fragment = if let Some(c) = &tc.custom {
             let opening = self.custom_calls.insert(index);
-            let raw = c.get("input").and_then(Value::as_str).unwrap_or("");
+            let raw = c.input.as_deref().unwrap_or("");
             if opening {
                 openai_freeform::stream_start(self.custom_tools.get(existing_name), raw)
             } else {
                 openai_freeform::stream_delta(raw)
             }
         } else {
-            func.and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
+            tc.function
+                .as_ref()
+                .and_then(|f| f.arguments.as_deref())
                 .unwrap_or("")
                 .to_owned()
         };
-        let extra = obj
-            .get("extra_content")
-            .filter(|v| is_valid_extra_content(v))
-            .cloned();
+        let extra = tc.extra_content;
 
-        if let Some(active) = self.tools.get_mut(&index) {
+        if let Some(ToolSlot::Active(active)) = self.tools.get_mut(&index) {
             if !fragment.is_empty() {
                 active.arguments.push_str(&fragment);
-                events.push(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
+                events.push_back(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
                     id: active.id.clone(),
                     name: active.name.clone(),
                     namespace: None,
@@ -1786,50 +2495,50 @@ impl ParserState {
             return Ok(());
         }
 
-        let pending = self.pending_tools.entry(index).or_default();
-        if pending.id.is_none() {
-            pending.id = tc_id.map(str::to_owned);
-        }
-        if pending.name.is_none() {
-            pending.name = name.map(str::to_owned);
-        }
-        pending.arguments.push_str(&fragment);
-        if pending.extra_content.is_none() && extra.is_some() {
-            pending.extra_content = extra;
-        }
+        let slot = self
+            .tools
+            .entry(index)
+            .or_insert_with(|| ToolSlot::Pending(PendingTool::default()));
+        if let ToolSlot::Pending(pending) = slot {
+            if pending.id.is_none() {
+                pending.id = tc_id.map(str::to_owned);
+            }
+            if pending.name.is_none() {
+                pending.name = name.map(str::to_owned);
+            }
+            pending.arguments.push_str(&fragment);
+            if pending.extra_content.is_none() && extra.is_some() {
+                pending.extra_content = extra;
+            }
 
-        if pending.id.is_some()
-            && pending.name.is_some()
-            && let Some(pending) = self.pending_tools.remove(&index)
-            && let (Some(id), Some(name)) = (pending.id, pending.name)
-        {
-            let native = self.tool_native(pending.extra_content.as_ref(), None);
-            events.push(StreamEvent::ToolInputStart(ToolInputStartEvent {
-                id: id.clone(),
-                name: name.clone(),
-                namespace: None,
-                provider_executed: None,
-                native,
-            }));
-            if !pending.arguments.is_empty() {
-                events.push(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
+            if let (Some(id), Some(name)) = (pending.id.take(), pending.name.take()) {
+                let arguments = std::mem::take(&mut pending.arguments);
+                let extra_content = pending.extra_content.take();
+                *slot = ToolSlot::Active(ActiveTool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    extra_content: extra_content.clone(),
+                    header: None,
+                });
+                let native = self.tool_native(extra_content.as_ref(), None);
+                events.push_back(StreamEvent::ToolInputStart(ToolInputStartEvent {
                     id: id.clone(),
                     name: name.clone(),
                     namespace: None,
-                    text: pending.arguments.clone(),
-                    input: None,
+                    provider_executed: None,
+                    native,
                 }));
+                if !arguments.is_empty() {
+                    events.push_back(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
+                        id,
+                        name,
+                        namespace: None,
+                        text: arguments,
+                        input: None,
+                    }));
+                }
             }
-            self.tools.insert(
-                index,
-                ActiveTool {
-                    id,
-                    name,
-                    arguments: pending.arguments,
-                    extra_content: pending.extra_content,
-                    header: None,
-                },
-            );
         }
 
         Ok(())
@@ -1837,12 +2546,9 @@ impl ParserState {
 
     fn find_tool_index_by_id(&self, id: Option<&str>) -> Option<usize> {
         let id = id?;
-        if let Some((&idx, _)) = self.tools.iter().find(|(_, t)| t.id == id) {
-            return Some(idx);
-        }
-        self.pending_tools
+        self.tools
             .iter()
-            .find(|(_, t)| t.id.as_deref() == Some(id))
+            .find(|(_, slot)| slot.id() == Some(id))
             .map(|(&idx, _)| idx)
     }
 
@@ -1871,7 +2577,7 @@ impl ParserState {
             .observed_reasoning_field
             .as_deref()
             .or(self.configured_reasoning_field.as_deref())?;
-        let mut inner = Map::new();
+        let mut inner = Map::with_capacity(1);
         inner.insert("reasoningField".into(), Value::String(field.to_owned()));
         let mut meta = NativeMetadata::new();
         meta.insert(self.metadata_key.clone(), inner);
@@ -1887,11 +2593,8 @@ impl ParserState {
         {
             inner.insert("reasoningField".into(), Value::String(field.to_owned()));
         }
-        if self.reasoning_details_observed {
-            inner.insert(
-                "reasoningDetails".into(),
-                Value::Array(self.reasoning_details.clone()),
-            );
+        if let Some(details) = &self.reasoning_details {
+            inner.insert("reasoningDetails".into(), Value::Array(details.clone()));
         }
         if let Some(op) = &self.reasoning_opaque {
             inner.insert("reasoningOpaque".into(), Value::String(op.clone()));
@@ -1905,17 +2608,17 @@ impl ParserState {
     }
 
     fn close_reasoning(&mut self, events: &mut Vec<StreamEvent>) {
-        if (self.reasoning_details_observed || self.reasoning_opaque.is_some())
-            && !self.reasoning_started
+        if (self.reasoning_details.is_some() || self.reasoning_opaque.is_some())
+            && self.reasoning_phase == BlockPhase::Idle
         {
-            self.reasoning_started = true;
+            self.reasoning_phase = BlockPhase::Open;
             events.push(StreamEvent::ReasoningStart(ReasoningStartEvent {
                 id: "reasoning-0".into(),
                 native: self.reasoning_delta_metadata(),
             }));
         }
-        if self.reasoning_started && !self.reasoning_ended {
-            self.reasoning_ended = true;
+        if self.reasoning_phase == BlockPhase::Open {
+            self.reasoning_phase = BlockPhase::Closed;
             events.push(StreamEvent::ReasoningEnd(ReasoningEndEvent {
                 id: "reasoning-0".into(),
                 text: None,
@@ -1925,8 +2628,8 @@ impl ParserState {
     }
 
     fn close_text(&mut self, events: &mut Vec<StreamEvent>) {
-        if self.text_started && !self.text_ended {
-            self.text_ended = true;
+        if self.text_phase == BlockPhase::Open {
+            self.text_phase = BlockPhase::Closed;
             events.push(StreamEvent::TextEnd(TextEndEvent {
                 id: "text-0".into(),
                 text: None,
@@ -1938,7 +2641,10 @@ impl ParserState {
     fn flush_tools(&mut self) -> Vec<StreamEvent> {
         let tools = std::mem::take(&mut self.tools);
         let mut out = Vec::with_capacity(tools.len() * 3);
-        for (idx, mut tool) in tools {
+        for (idx, slot) in tools {
+            let ToolSlot::Active(mut tool) = slot else {
+                continue;
+            };
             if self.custom_calls.contains(&idx) {
                 let closed = format!("{}{}", tool.arguments, openai_freeform::STREAM_END);
                 out.push(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
@@ -1981,20 +2687,19 @@ impl ParserState {
     }
 
     pub fn finalize(&mut self) -> Result<Vec<StreamEvent>> {
-        if self.finalized {
+        if self.stream_phase == StreamPhase::Finalized {
             return Ok(Vec::new());
         }
-        self.finalized = true;
+        self.stream_phase = StreamPhase::Finalized;
 
         if self.finish.is_none() && self.require_finish_reason {
-            return Err(AiError::new(AiErrorReason::Provider {
-                message: "OpenAI Chat stream ended without finish_reason".into(),
-                body: None,
-                http: None,
-                code: None,
-                problem: ProviderProblem::IncompleteStream,
-                retry_after_ms: None,
-            }));
+            return Err(AiError::new(
+                AiErrorReason::Provider {
+                    problem: ProviderProblem::IncompleteStream,
+                    retry_after: None,
+                },
+                "OpenAI Chat stream ended without finish_reason",
+            ));
         }
 
         let mut events = Vec::new();
@@ -2032,19 +2737,30 @@ impl ParserState {
     }
 }
 
-fn extract_reasoning_delta<'a>(
-    delta: &'a Map<String, Value>,
-    configured: Option<&'a str>,
-) -> Option<(&'a str, &'a str)> {
-    let candidates = [
-        configured,
-        Some("reasoning_content"),
-        Some("reasoning"),
-        Some("reasoning_text"),
-    ];
-    for field in candidates.into_iter().flatten() {
-        if let Some(text) = delta.get(field).and_then(Value::as_str)
-            && !text.is_empty()
+fn extract_reasoning_delta<'a, 'c>(
+    delta: &mut WireDelta<'a>,
+    configured: Option<&'c str>,
+) -> Option<(&'c str, Cow<'a, str>)> {
+    if let Some(field) = configured {
+        let candidate = match field {
+            "reasoning_content" => &mut delta.reasoning_content,
+            "reasoning" => &mut delta.reasoning,
+            "reasoning_text" => &mut delta.reasoning_text,
+            _ => &mut delta.configured_reasoning,
+        };
+        if candidate.as_deref().is_some_and(|s| !s.is_empty())
+            && let Some(text) = candidate.take()
+        {
+            return Some((field, text));
+        }
+    }
+    for (field, slot) in [
+        ("reasoning_content", &mut delta.reasoning_content),
+        ("reasoning", &mut delta.reasoning),
+        ("reasoning_text", &mut delta.reasoning_text),
+    ] {
+        if slot.as_deref().is_some_and(|s| !s.is_empty())
+            && let Some(text) = slot.take()
         {
             return Some((field, text));
         }
@@ -2054,22 +2770,24 @@ fn extract_reasoning_delta<'a>(
 
 fn map_finish_reason(raw: &str, body: &str) -> Result<FinishDetails> {
     match raw {
-        "error" => Err(AiError::new(AiErrorReason::Provider {
-            message: "Provider reported an error (finish_reason: error)".into(),
-            body: Some(body.to_owned()),
-            http: None,
-            code: reported_code(Some(body), None),
-            problem: ProviderProblem::Unknown,
-            retry_after_ms: None,
-        })),
-        "network_error" => Err(AiError::new(AiErrorReason::Provider {
-            message: "Provider reported a network error (finish_reason: network_error)".into(),
-            body: Some(body.to_owned()),
-            http: None,
-            code: reported_code(Some(body), None),
-            problem: ProviderProblem::Internal,
-            retry_after_ms: None,
-        })),
+        "error" => Err(AiError::new(
+            AiErrorReason::Provider {
+                problem: ProviderProblem::Unknown,
+                retry_after: None,
+            },
+            "Provider reported an error (finish_reason: error)",
+        )
+        .with_body(Some(body.to_owned()))
+        .with_code(reported_code(Some(body), None))),
+        "network_error" => Err(AiError::new(
+            AiErrorReason::Provider {
+                problem: ProviderProblem::Internal,
+                retry_after: None,
+            },
+            "Provider reported a network error (finish_reason: network_error)",
+        )
+        .with_body(Some(body.to_owned()))
+        .with_code(reported_code(Some(body), None))),
         "stop" | "end" => Ok(FinishDetails::new(FinishReason::Stop).with_raw(raw)),
         "length" | "model_context_window_exceeded" => {
             Ok(FinishDetails::new(FinishReason::Length).with_raw(raw))
@@ -2084,8 +2802,7 @@ fn map_finish_reason(raw: &str, body: &str) -> Result<FinishDetails> {
     }
 }
 
-fn map_usage(value: &Value, metadata_key: &str, frame: &Value) -> Option<Usage> {
-    let obj = value.as_object()?;
+fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Option<f64>) -> Usage {
     let input = obj.get("prompt_tokens").and_then(Value::as_u64);
     let completion = obj.get("completion_tokens").and_then(Value::as_u64);
     let cached = obj
@@ -2123,10 +2840,25 @@ fn map_usage(value: &Value, metadata_key: &str, frame: &Value) -> Option<Usage> 
     };
     let non_cached = subtract_tokens(input, sum_tokens(cached, cache_write));
     let total = reported_total.or_else(|| sum_tokens(input, output));
-    let cost = reported_billing(obj, &[frame]);
+    let cost = obj
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|usd| UsageCost {
+            usd,
+            source: UsageCostSource::Provider,
+        })
+        .or_else(|| {
+            copilot_nano_aiu
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|nano| UsageCost {
+                    usd: nano / 100_000_000_000.0,
+                    source: UsageCostSource::Provider,
+                })
+        });
     let mut native = NativeMetadata::new();
-    native.insert(metadata_key.to_owned(), obj.clone());
-    Some(Usage {
+    native.insert(metadata_key.to_owned(), obj);
+    Usage {
         context_tokens: None,
         input_tokens: input,
         output_tokens: output,
@@ -2139,5 +2871,55 @@ fn map_usage(value: &Value, metadata_key: &str, frame: &Value) -> Option<Usage> 
         cost,
         native: Some(native),
         ..Default::default()
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Provider;
+
+    fn test_state() -> ParserState {
+        let model = Provider::builder("openai")
+            .base_url("https://api.openai.com/v1")
+            .api(api())
+            .build_builtin()
+            .try_model("gpt-4.1-mini")
+            .unwrap();
+        ParserState::from_request(&Request::prompt(model, "hi"))
+    }
+
+    #[test]
+    fn step_str_distinguishes_non_object_json_from_malformed_json_and_handles_escapes() {
+        let mut state = test_state();
+        let mut out = VecDeque::new();
+
+        for non_obj in ["[1, 2]", "  42 ", r#""hello""#, "null"] {
+            let err = state.step_str_into(non_obj, &mut out).unwrap_err();
+            assert!(
+                err.message().contains("expected JSON object"),
+                "for {non_obj}: {}",
+                err.message()
+            );
+        }
+
+        for malformed in ["not-json", "{broken", r#" { "choices": [] } trailing"#] {
+            let err = state.step_str_into(malformed, &mut out).unwrap_err();
+            assert!(
+                err.message().contains("Invalid JSON"),
+                "for {malformed}: {}",
+                err.message()
+            );
+        }
+
+        state
+            .step_str_into(
+                r#"  {"choices":[{"delta":{"content":"hi\nthere","tool_calls":123},"finish_reason":null}]} "#,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[1], StreamEvent::TextDelta(d) if d.text == "hi
+there"));
+    }
 }
