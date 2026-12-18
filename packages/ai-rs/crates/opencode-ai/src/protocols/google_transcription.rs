@@ -1,6 +1,7 @@
 //! Google Gemini Transcription (`generateContent` / `streamGenerateContent`) protocol mirroring
 //! `packages/ai/src/protocols/google-transcription.ts`.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -20,26 +21,18 @@ use crate::schema::options::{NativeOptions, deep_merge_json};
 use crate::transport::ExecutedResponse;
 use crate::transport::sse::{SseOptions, SseStream};
 
-pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-
-/// Typed provider-native `generationConfig` options for Google Transcription; unknown keys pass through.
+/// Typed provider-native `generationConfig` options for Google Transcription. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoogleTranscriptionOptions {
     #[serde(
         rename = "audioTranscriptionConfig",
         skip_serializing_if = "Option::is_none"
     )]
+    /// Audio transcription config.
     pub audio_transcription_config: Option<Value>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
-impl GoogleTranscriptionOptions {
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
-        self
-    }
-}
+impl GoogleTranscriptionOptions {}
 
 impl From<GoogleTranscriptionOptions> for NativeOptions {
     fn from(options: GoogleTranscriptionOptions) -> Self {
@@ -214,7 +207,7 @@ impl TranscriptionProtocol for GoogleTranscriptionProtocol {
             ),
             ("generationConfig".to_owned(), Value::Object(gen_config)),
         ]);
-        if let Some(overlay) = &request.http.body {
+        if let Some(overlay) = request.http.body_object()? {
             deep_merge_json(&mut body, overlay.clone());
         }
 
@@ -231,84 +224,115 @@ impl TranscriptionProtocol for GoogleTranscriptionProtocol {
         let route_id = request.model.api().name().to_owned();
         let route_name = self.name();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TranscriptionEvent>>(32);
-        tokio::spawn(async move {
-            let mut state = GoogleTxState::Streaming(TxAcc::default());
+        enum InputPhase {
+            Sse(SseStream<crate::transport::TimedBodyStream>),
+            Document(Option<crate::transport::TimedBodyStream>),
+            Finish,
+            Done,
+        }
 
-            if mode == MediaMode::Stream {
-                let mut sse = SseStream::new(response.body, SseOptions::default());
-                while let Some(item) = sse.next().await {
-                    let frame = match item {
-                        Ok(ev) => ev.data,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    match step_google_tx(state, &route_id, route_name, &frame) {
-                        Ok((next, events)) => {
-                            state = next;
-                            for ev in events {
-                                if tx.send(Ok(ev)).await.is_err() {
-                                    return;
+        struct Driver {
+            route_id: String,
+            route_name: &'static str,
+            state: Option<GoogleTxState>,
+            pending: VecDeque<TranscriptionEvent>,
+            phase: InputPhase,
+        }
+
+        let phase = if mode == MediaMode::Stream {
+            InputPhase::Sse(SseStream::new(response.body, SseOptions::default()))
+        } else {
+            InputPhase::Document(Some(response.body))
+        };
+
+        let driver = Driver {
+            route_id,
+            route_name,
+            state: Some(GoogleTxState::Streaming(TxAcc::default())),
+            pending: VecDeque::new(),
+            phase,
+        };
+
+        TranscriptionEventStream::new(futures_util::stream::unfold(driver, |mut drv| async move {
+            loop {
+                if let Some(ev) = drv.pending.pop_front() {
+                    return Some((Ok(ev), drv));
+                }
+                match &mut drv.phase {
+                    InputPhase::Done => return None,
+                    InputPhase::Finish => {
+                        drv.phase = InputPhase::Done;
+                        let final_event = match drv.state.take() {
+                            Some(GoogleTxState::Finished(acc)) => {
+                                let usage = acc.meta.to_usage("google");
+                                let native = Some(acc.meta.native_metadata("google"));
+                                Ok(TranscriptionEvent::Finish(Box::new(
+                                    TranscriptionFinishEvent {
+                                        text: acc.text,
+                                        segments: (!acc.segments.is_empty())
+                                            .then_some(acc.segments),
+                                        words: (!acc.words.is_empty()).then_some(acc.words),
+                                        language: None,
+                                        duration_seconds: None,
+                                        usage,
+                                        native,
+                                    },
+                                )))
+                            }
+                            _ => Err(AiError::incomplete_stream(
+                                "The provider response ended unexpectedly.",
+                            )),
+                        };
+                        return Some((final_event, drv));
+                    }
+                    InputPhase::Sse(sse) => match sse.next().await {
+                        Some(Ok(ev)) => {
+                            let cur = drv.state.take()?;
+                            match step_google_tx(cur, &drv.route_id, drv.route_name, &ev.data) {
+                                Ok((next, events)) => {
+                                    drv.state = Some(next);
+                                    drv.pending.extend(events);
+                                }
+                                Err(err) => {
+                                    drv.phase = InputPhase::Done;
+                                    return Some((Err(err), drv));
                                 }
                             }
                         }
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
+                        Some(Err(err)) => {
+                            drv.phase = InputPhase::Done;
+                            return Some((Err(err), drv));
                         }
-                    }
-                }
-            } else {
-                let doc = match read_document(response.body).await {
-                    Ok(d) => d,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                };
-                match step_google_tx(state, &route_id, route_name, &doc) {
-                    Ok((next, events)) => {
-                        state = next;
-                        for ev in events {
-                            if tx.send(Ok(ev)).await.is_err() {
-                                return;
+                        None => drv.phase = InputPhase::Finish,
+                    },
+                    InputPhase::Document(body_slot) => {
+                        let Some(body) = body_slot.take() else {
+                            drv.phase = InputPhase::Finish;
+                            continue;
+                        };
+                        match read_document(body).await {
+                            Ok(doc) => {
+                                let cur = drv.state.take()?;
+                                match step_google_tx(cur, &drv.route_id, drv.route_name, &doc) {
+                                    Ok((next, events)) => {
+                                        drv.state = Some(next);
+                                        drv.pending.extend(events);
+                                        drv.phase = InputPhase::Finish;
+                                    }
+                                    Err(err) => {
+                                        drv.phase = InputPhase::Done;
+                                        return Some((Err(err), drv));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                drv.phase = InputPhase::Done;
+                                return Some((Err(err), drv));
                             }
                         }
                     }
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
                 }
             }
-
-            let final_event = match state {
-                GoogleTxState::Streaming(_) => Err(AiError::incomplete_stream(
-                    "The provider response ended unexpectedly.",
-                )),
-                GoogleTxState::Finished(acc) => {
-                    let usage = acc.meta.to_usage("google");
-                    let native = Some(acc.meta.native_metadata("google"));
-                    Ok(TranscriptionEvent::Finish(Box::new(
-                        TranscriptionFinishEvent {
-                            text: acc.text,
-                            segments: (!acc.segments.is_empty()).then_some(acc.segments),
-                            words: (!acc.words.is_empty()).then_some(acc.words),
-                            language: None,
-                            duration_seconds: None,
-                            usage,
-                            native,
-                        },
-                    )))
-                }
-            };
-            let _ = tx.send(final_event).await;
-        });
-
-        TranscriptionEventStream::new(futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
         }))
     }
 }

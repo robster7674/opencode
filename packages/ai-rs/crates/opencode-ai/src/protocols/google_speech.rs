@@ -1,6 +1,7 @@
 //! Google Gemini TTS (`generateContent` / `streamGenerateContent`) protocol mirroring
 //! `packages/ai/src/protocols/google-speech.ts`.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -22,28 +23,23 @@ use crate::schema::options::{NativeOptions, deep_merge_json};
 use crate::transport::ExecutedResponse;
 use crate::transport::sse::{SseOptions, SseStream};
 
-pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_SAMPLE_RATE: u32 = 24000;
 
-/// Typed provider-native `generationConfig` options for Google Speech; unknown keys pass through.
+/// Typed provider-native `generationConfig` options for Google Speech. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoogleSpeechOptions {
+    /// Sampling temperature controlling randomness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Best-effort deterministic sampling seed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Speech config.
     #[serde(rename = "speechConfig", skip_serializing_if = "Option::is_none")]
     pub speech_config: Option<Value>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
-impl GoogleSpeechOptions {
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
-        self
-    }
-}
+impl GoogleSpeechOptions {}
 
 impl From<GoogleSpeechOptions> for NativeOptions {
     fn from(options: GoogleSpeechOptions) -> Self {
@@ -135,7 +131,7 @@ impl SpeechProtocol for GoogleSpeechProtocol {
                 format!("{} does not return timestamps", self.name()),
             ));
         }
-        if request.format.as_deref() == Some("pcm")
+        if request.format.as_ref().map(|f| f.as_str()) == Some("pcm")
             && mode == MediaMode::Generate
             && is_gemini_38_tts(request.model.id())
         {
@@ -149,7 +145,7 @@ impl SpeechProtocol for GoogleSpeechProtocol {
                 ),
             ));
         }
-        if let Some(format) = request.format.as_deref()
+        if let Some(format) = request.format.as_ref().map(|f| f.as_str())
             && format != "pcm"
         {
             return Err(AiError::unsupported_for(
@@ -194,7 +190,7 @@ impl SpeechProtocol for GoogleSpeechProtocol {
             ),
             ("generationConfig".to_owned(), Value::Object(gen_config)),
         ]);
-        if let Some(overlay) = &request.http.body {
+        if let Some(overlay) = request.http.body_object()? {
             deep_merge_json(&mut body, overlay.clone());
         }
 
@@ -210,125 +206,164 @@ impl SpeechProtocol for GoogleSpeechProtocol {
     ) -> SpeechEventStream {
         let route_id = request.model.api().name().to_owned();
         let route_name = self.name();
-        let requested_format = request.format.clone();
+        let requested_format = request.format.as_ref().map(|f| f.as_str().to_owned());
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SpeechEvent>>(32);
-        tokio::spawn(async move {
-            let mut state = GoogleSpeechState::Streaming {
+        enum InputPhase {
+            Sse(SseStream<crate::transport::TimedBodyStream>),
+            Document(Option<crate::transport::TimedBodyStream>),
+            Finish,
+            Done,
+        }
+
+        struct Driver {
+            route_id: String,
+            route_name: &'static str,
+            requested_format: Option<String>,
+            state: Option<GoogleSpeechState>,
+            pending: VecDeque<SpeechEvent>,
+            phase: InputPhase,
+        }
+
+        let phase = if mode == MediaMode::Stream {
+            InputPhase::Sse(SseStream::new(response.body, SseOptions::default()))
+        } else {
+            InputPhase::Document(Some(response.body))
+        };
+
+        let driver = Driver {
+            route_id,
+            route_name,
+            requested_format,
+            state: Some(GoogleSpeechState::Streaming {
                 chunks: Vec::new(),
                 meta: GeminiMetadata::default(),
                 mime_type: None,
-            };
+            }),
+            pending: VecDeque::new(),
+            phase,
+        };
 
-            if mode == MediaMode::Stream {
-                let mut sse = SseStream::new(response.body, SseOptions::default());
-                while let Some(item) = sse.next().await {
-                    let frame = match item {
-                        Ok(ev) => ev.data,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    match step_google_speech(state, &route_id, route_name, &frame) {
-                        Ok((next, deltas)) => {
-                            state = next;
-                            for chunk in deltas {
-                                if tx
-                                    .send(Ok(SpeechEvent::AudioDelta { chunk }))
-                                    .await
-                                    .is_err()
+        SpeechEventStream::new(futures_util::stream::unfold(driver, |mut drv| async move {
+            loop {
+                if let Some(ev) = drv.pending.pop_front() {
+                    return Some((Ok(ev), drv));
+                }
+                match &mut drv.phase {
+                    InputPhase::Done => return None,
+                    InputPhase::Finish => {
+                        drv.phase = InputPhase::Done;
+                        let final_event = match drv.state.take() {
+                            Some(GoogleSpeechState::Finished {
+                                chunks,
+                                meta,
+                                mime_type,
+                                finish_reason,
+                            }) => {
+                                let sample_rate = parse_sample_rate(mime_type.as_deref())
+                                    .unwrap_or(DEFAULT_SAMPLE_RATE);
+                                let is_wav = mime_type
+                                    .as_deref()
+                                    .and_then(|m| m.split(';').next())
+                                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("audio/wav"));
+                                let output = if is_wav {
+                                    container("wav", Some(sample_rate))
+                                } else {
+                                    pcm(
+                                        PcmEncoding::PcmS16le,
+                                        Some(sample_rate),
+                                        Some(mime_type.unwrap_or_else(|| {
+                                            format!("audio/L16;codec=pcm;rate={sample_rate}")
+                                        })),
+                                    )
+                                };
+
+                                if drv.requested_format.as_deref() == Some("pcm")
+                                    && output.info.format.as_deref() != Some("pcm")
                                 {
-                                    return;
+                                    let got = output.info.format.as_deref().unwrap_or("unknown");
+                                    Err(AiError::invalid_output(
+                                        &drv.route_id,
+                                        format!(
+                                            "Google Speech returned {got} instead of the requested raw PCM"
+                                        ),
+                                        None,
+                                    ))
+                                } else {
+                                    let usage = meta.to_usage("google");
+                                    let native = Some(meta.native_metadata("google"));
+                                    let detail = format!("finish reason: {finish_reason}");
+                                    finish_audio(
+                                        &drv.route_id,
+                                        chunks,
+                                        output,
+                                        usage,
+                                        native,
+                                        Some(&detail),
+                                    )
+                                }
+                            }
+                            _ => Err(AiError::incomplete_stream(
+                                "The provider response ended unexpectedly.",
+                            )),
+                        };
+                        return Some((final_event, drv));
+                    }
+                    InputPhase::Sse(sse) => match sse.next().await {
+                        Some(Ok(ev)) => {
+                            let cur = drv.state.take()?;
+                            match step_google_speech(cur, &drv.route_id, drv.route_name, &ev.data) {
+                                Ok((next, deltas)) => {
+                                    drv.state = Some(next);
+                                    drv.pending.extend(
+                                        deltas
+                                            .into_iter()
+                                            .map(|chunk| SpeechEvent::AudioDelta { chunk }),
+                                    );
+                                }
+                                Err(err) => {
+                                    drv.phase = InputPhase::Done;
+                                    return Some((Err(err), drv));
                                 }
                             }
                         }
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
+                        Some(Err(err)) => {
+                            drv.phase = InputPhase::Done;
+                            return Some((Err(err), drv));
                         }
-                    }
-                }
-            } else {
-                let doc = match read_document(response.body).await {
-                    Ok(d) => d,
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
-                };
-                match step_google_speech(state, &route_id, route_name, &doc) {
-                    Ok((next, deltas)) => {
-                        state = next;
-                        for chunk in deltas {
-                            if tx
-                                .send(Ok(SpeechEvent::AudioDelta { chunk }))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                        None => drv.phase = InputPhase::Finish,
+                    },
+                    InputPhase::Document(body_slot) => {
+                        let Some(body) = body_slot.take() else {
+                            drv.phase = InputPhase::Finish;
+                            continue;
+                        };
+                        match read_document(body).await {
+                            Ok(doc) => {
+                                let cur = drv.state.take()?;
+                                match step_google_speech(cur, &drv.route_id, drv.route_name, &doc) {
+                                    Ok((next, deltas)) => {
+                                        drv.state = Some(next);
+                                        drv.pending.extend(
+                                            deltas
+                                                .into_iter()
+                                                .map(|chunk| SpeechEvent::AudioDelta { chunk }),
+                                        );
+                                        drv.phase = InputPhase::Finish;
+                                    }
+                                    Err(err) => {
+                                        drv.phase = InputPhase::Done;
+                                        return Some((Err(err), drv));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                drv.phase = InputPhase::Done;
+                                return Some((Err(err), drv));
                             }
                         }
                     }
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
-                    }
                 }
             }
-
-            let final_event = match state {
-                GoogleSpeechState::Streaming { .. } => Err(AiError::incomplete_stream(
-                    "The provider response ended unexpectedly.",
-                )),
-                GoogleSpeechState::Finished {
-                    chunks,
-                    meta,
-                    mime_type,
-                    finish_reason,
-                } => {
-                    let sample_rate =
-                        parse_sample_rate(mime_type.as_deref()).unwrap_or(DEFAULT_SAMPLE_RATE);
-                    let is_wav = mime_type
-                        .as_deref()
-                        .and_then(|m| m.split(';').next())
-                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("audio/wav"));
-                    let output = if is_wav {
-                        container("wav", Some(sample_rate))
-                    } else {
-                        pcm(
-                            PcmEncoding::PcmS16le,
-                            Some(sample_rate),
-                            Some(mime_type.unwrap_or_else(|| {
-                                format!("audio/L16;codec=pcm;rate={sample_rate}")
-                            })),
-                        )
-                    };
-
-                    if requested_format.as_deref() == Some("pcm")
-                        && output.info.format.as_deref() != Some("pcm")
-                    {
-                        let got = output.info.format.as_deref().unwrap_or("unknown");
-                        Err(AiError::invalid_output(
-                            &route_id,
-                            format!(
-                                "Google Speech returned {got} instead of the requested raw PCM"
-                            ),
-                            None,
-                        ))
-                    } else {
-                        let usage = meta.to_usage("google");
-                        let native = Some(meta.native_metadata("google"));
-                        let detail = format!("finish reason: {finish_reason}");
-                        finish_audio(&route_id, chunks, output, usage, native, Some(&detail))
-                    }
-                }
-            };
-            let _ = tx.send(final_event).await;
-        });
-
-        SpeechEventStream::new(futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
         }))
     }
 }

@@ -74,8 +74,11 @@ impl ExtractionProtocol for CloudflareRunExtractionProtocol {
             fields.insert(name.clone(), Value::Object(obj));
         }
 
-        let mut body = merge_json_records(&request.native, request.http.body.as_ref());
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        let mut body = merge_json_records(&request.native, request.http.body_object()?);
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         body.insert("state".into(), Value::String(request.input.clone()));
         body.insert("fields".into(), Value::Object(fields));
         if let Some(reference_date) = &request.reference_date {
@@ -99,31 +102,25 @@ impl ExtractionProtocol for CloudflareRunExtractionProtocol {
                 Some(body.to_owned()),
             )
         })?;
-        let result = envelope.result;
+        let mut result = envelope.result;
 
         let mut answers = BTreeMap::new();
         for (name, field) in &request.fields {
-            let Some(raw) = result.answers.get(name) else {
+            let Some(raw) = result.answers.remove(name) else {
                 return Err(AiError::invalid_output(
                     ID,
                     format!("{NAME} returned no answer for {name}"),
                     Some(body.to_owned()),
                 ));
             };
-            let Some(raw_obj) = raw.as_object() else {
+            let Value::Object(raw_obj) = raw else {
                 return Err(AiError::invalid_output(
                     ID,
                     format!("{NAME} returned an invalid answer for {name}"),
                     Some(body.to_owned()),
                 ));
             };
-            let decoded = decode_field_answer(&field.field_type, raw, raw_obj).map_err(|err| {
-                AiError::invalid_output(
-                    ID,
-                    format!("{NAME} returned an invalid answer for {name}: {err}"),
-                    Some(body.to_owned()),
-                )
-            })?;
+            let decoded = decode_field_answer(name, &field.field_type, raw_obj, body)?;
             answers.insert(name.clone(), decoded);
         }
 
@@ -161,59 +158,72 @@ impl ExtractionProtocol for CloudflareRunExtractionProtocol {
 }
 
 fn decode_field_answer(
+    name: &str,
     field_type: &str,
-    raw: &Value,
-    raw_obj: &Map<String, Value>,
-) -> std::result::Result<ExtractionAnswer, String> {
+    raw_obj: Map<String, Value>,
+    body: &str,
+) -> Result<ExtractionAnswer> {
+    let invalid = |detail: &dyn std::fmt::Display| {
+        AiError::invalid_output(
+            ID,
+            format!("{NAME} returned an invalid answer for {name}: {detail}"),
+            Some(body.to_owned()),
+        )
+    };
     match field_type {
         "text" | "date" | "time" | "datetime" => {
             if !raw_obj.contains_key("value") {
-                return Err("missing required `value` field".into());
+                return Err(invalid(&"missing required `value` field"));
             }
             let parsed: ExtractionValueAnswer<String> =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(Value::Object(raw_obj)).map_err(|e| invalid(&e))?;
             Ok(ExtractionAnswer::Text(parsed))
         }
         "number" | "duration" => {
             if !raw_obj.contains_key("value") {
-                return Err("missing required `value` field".into());
+                return Err(invalid(&"missing required `value` field"));
             }
             let parsed: ExtractionValueAnswer<f64> =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(Value::Object(raw_obj)).map_err(|e| invalid(&e))?;
             Ok(ExtractionAnswer::Number(parsed))
         }
         "list" => {
             if !raw_obj.contains_key("value") {
-                return Err("missing required `value` field".into());
+                return Err(invalid(&"missing required `value` field"));
             }
             let parsed: ExtractionListAnswer =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(Value::Object(raw_obj)).map_err(|e| invalid(&e))?;
             Ok(ExtractionAnswer::List(parsed))
         }
         "estimate" => {
             let parsed: ExtractionEstimateAnswer =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(Value::Object(raw_obj)).map_err(|e| invalid(&e))?;
             Ok(ExtractionAnswer::Estimate(parsed))
         }
         "forecast" => {
             let parsed: ExtractionForecastAnswer =
-                serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                serde_json::from_value(Value::Object(raw_obj)).map_err(|e| invalid(&e))?;
             Ok(ExtractionAnswer::Forecast(parsed))
         }
-        _ => Ok(ExtractionAnswer::Custom(raw_obj.clone())),
+        _ => Ok(ExtractionAnswer::Custom(raw_obj)),
     }
 }
 
 /// Settings for [`cloudflare_workers_ai_extraction_model`].
 #[derive(Debug, Clone, Default)]
 pub struct CloudflareExtractionSettings {
+    /// Account ID.
     pub account_id: Option<String>,
+    /// Base URL override for outbound requests.
     pub base_url: Option<String>,
+    /// Per-request credential override taking precedence over provider auth.
     pub api_key: Option<Secret>,
+    /// No auth.
     pub no_auth: bool,
 }
 
 impl CloudflareExtractionSettings {
+    /// Account.
     pub fn account(account_id: impl Into<String>) -> Self {
         Self {
             account_id: Some(account_id.into()),
@@ -221,6 +231,7 @@ impl CloudflareExtractionSettings {
         }
     }
 
+    /// Base URL.
     pub fn base_url(base_url: impl Into<String>) -> Self {
         Self {
             base_url: Some(base_url.into()),
@@ -228,11 +239,13 @@ impl CloudflareExtractionSettings {
         }
     }
 
+    /// Set API key.
     pub fn api_key(mut self, key: impl Into<Secret>) -> Self {
         self.api_key = Some(key.into());
         self
     }
 
+    /// Set no auth.
     pub fn no_auth(mut self) -> Self {
         self.no_auth = true;
         self
@@ -253,26 +266,30 @@ pub(crate) fn cloudflare_run_base_url(
             url::form_urlencoded::byte_serialize(account.as_bytes()).collect::<String>()
         ),
         (None, _) => {
-            return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-                message: format!("{name}.configure requires accountId unless baseURL is supplied"),
-                provider: provider_id.to_owned(),
-            }));
+            return Err(AiError::new(
+                AiErrorReason::ProviderConfiguration {
+                    provider: provider_id.into(),
+                },
+                format!("{name}.configure requires accountId unless baseURL is supplied"),
+            ));
         }
     };
     let Some(prefix) = ai_v1.strip_suffix("/ai/v1") else {
-        return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-            message: format!(
+        return Err(AiError::new(
+            AiErrorReason::ProviderConfiguration {
+                provider: provider_id.into(),
+            },
+            format!(
                 "{name} needs accountId or a baseURL ending in /ai/v1 to derive the Run API base"
             ),
-            provider: provider_id.to_owned(),
-        }));
+        ));
     };
     Ok(format!("{prefix}/ai/run"))
 }
 
 /// Experimental: build a Clairic extraction [`Model`] on Cloudflare Workers AI's Run API.
 pub fn cloudflare_workers_ai_extraction_model(
-    model_id: impl Into<String>,
+    model_id: impl Into<crate::schema::ids::ModelId>,
     settings: CloudflareExtractionSettings,
 ) -> Result<Model> {
     let run_base = cloudflare_run_base_url(

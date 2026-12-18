@@ -8,8 +8,9 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{Api, LanguageProtocol};
 use crate::error::{AiError, Result};
-use crate::protocols::regional_responses::{
-    self, ParserState, ResponsesAdapter, emit_hosted_tool_done, is_common_hosted_item,
+use crate::protocols::open_responses::{
+    self, DialectAdapter, ParserState, ProviderAdapter, emit_hosted_tool_done,
+    is_common_hosted_item,
 };
 use crate::protocols::regional_shared::{parse_opt_bool, parse_opt_str};
 use crate::schema::events::{EventStream, StreamEvent};
@@ -18,28 +19,6 @@ use crate::schema::tools::ToolDefinition;
 use crate::transport::ExecutedResponse;
 
 const ADAPTER: &str = "alibaba-responses";
-
-pub const NATIVE_KEYS: &[&str] = &[
-    // Inherited Open Responses keys
-    "store",
-    "metadata",
-    "safetyIdentifier",
-    "streamOptions",
-    "topLogprobs",
-    "reasoningEffort",
-    "reasoningSummary",
-    "include",
-    "textVerbosity",
-    "serviceTier",
-    "truncation",
-    "allowedTools",
-    "maxToolCalls",
-    "parallelToolCalls",
-    // Alibaba Responses keys
-    "enableThinking",
-    "previousResponseId",
-    "conversation",
-];
 
 enum AlibabaHostedTool {
     WebSearch,
@@ -99,7 +78,7 @@ impl<'a> AlibabaResponsesOptions<'a> {
 
 struct AlibabaResponsesAdapter;
 
-impl ResponsesAdapter for AlibabaResponsesAdapter {
+impl ProviderAdapter for AlibabaResponsesAdapter {
     fn id(&self) -> &'static str {
         ADAPTER
     }
@@ -108,6 +87,13 @@ impl ResponsesAdapter for AlibabaResponsesAdapter {
         "Alibaba Responses"
     }
 
+    fn restore_hosted_tool_item(&self, item: &Value) -> Option<Value> {
+        let obj = item.as_object()?;
+        (is_common_hosted_item(obj) || is_web_extractor_item(obj)).then(|| item.clone())
+    }
+}
+
+impl DialectAdapter for AlibabaResponsesAdapter {
     fn lower_native_tool(&self, tool: &ToolDefinition) -> Option<Result<Value>> {
         let native = tool.native.as_ref()?;
         Some(
@@ -116,14 +102,15 @@ impl ResponsesAdapter for AlibabaResponsesAdapter {
         )
     }
 
-    fn is_hosted_replay_item(&self, item: &Map<String, Value>) -> bool {
-        is_common_hosted_item(item) || is_web_extractor_item(item)
+    fn has_stream_hooks(&self) -> bool {
+        true
     }
 
     fn intercept_event(
         &self,
         state: &mut ParserState,
         event: &mut Map<String, Value>,
+        _raw_str: &str,
     ) -> Result<Option<Vec<StreamEvent>>> {
         if event.get("type").and_then(Value::as_str) != Some("response.output_item.done") {
             return Ok(None);
@@ -202,17 +189,17 @@ impl LanguageProtocol for AlibabaResponsesProtocol {
     }
 
     fn path(&self) -> &'static str {
-        regional_responses::PATH
+        open_responses::PATH
     }
 
-    fn native_keys(&self) -> &'static [&'static str] {
-        NATIVE_KEYS
+    fn supports_effort_updates(&self, request: &Request) -> bool {
+        open_responses::OpenResponsesProtocol.supports_effort_updates(request)
     }
 
     fn encode_request(&self, request: &Request) -> Result<Map<String, Value>> {
         let opts = AlibabaResponsesOptions::parse(&request.native)?;
         let mut body =
-            regional_responses::encode_request_with_adapter(request, &AlibabaResponsesAdapter)?;
+            open_responses::encode_request_with_dialect(request, &AlibabaResponsesAdapter)?;
 
         if let Some(v) = opts.enable_thinking {
             body.insert("enable_thinking".into(), Value::Bool(v));
@@ -243,7 +230,7 @@ impl LanguageProtocol for AlibabaResponsesProtocol {
     }
 
     fn decode_stream(&self, request: &Request, response: ExecutedResponse) -> EventStream {
-        regional_responses::decode_stream_with_adapter(
+        open_responses::decode_stream_with_dialect(
             request,
             response,
             Arc::new(AlibabaResponsesAdapter),

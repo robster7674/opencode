@@ -10,8 +10,10 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
   workerd profile and SDK hosts do not.
 
   Use it only where clients are the TUI, the web UI the server serves itself, and SSH port forwards. It locks out the
-  OpenCode desktop app (`oc://renderer`, which also starts servers that inherit your shell environment, so do not export
-  the variable from a shell profile) and the hosted app on opencode.ai.
+  hosted app on opencode.ai and a Rune Web page served from anywhere else (such as `scripts/web.ps1` on port 8790). The
+  native Rune desktop app sends no `Origin` header, so strict mode does not affect it; `oc://renderer` was the origin of
+  the Electron desktop app upstream removed on 2026-12-13. The desktop app can still start servers that inherit your
+  shell environment, so do not export the variable from a shell profile.
 
   Also includes upstream PR anomalyco/opencode#55956: `oc://renderer` must match exactly, and loopback origins use an
   anchored pattern. That pattern also accepts port-less, `https` and `[::1]` loopback origins in the default mode.

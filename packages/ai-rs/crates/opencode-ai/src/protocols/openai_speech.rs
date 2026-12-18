@@ -15,34 +15,30 @@ use crate::error::{AiError, Result};
 use crate::media::speech::{SpeechEvent, SpeechEventStream, SpeechProtocol, SpeechRequest};
 use crate::media::{MediaBody, MediaMode, SentBodyMeta};
 use crate::protocols::shared::json_number_f64;
-use crate::protocols::speech_common::{PcmEncoding, container, finish_audio, pcm};
+use crate::protocols::speech_common::{
+    AudioOutputDesc, PcmEncoding, container, finish_audio, pcm, pull_raw_audio_stream,
+};
 use crate::schema::events::{AudioMeter, Usage, UsageFlow};
 use crate::schema::options::{NativeOptions, deep_merge_json};
 use crate::transport::ExecutedResponse;
 use crate::transport::sse::{SseOptions, SseStream};
 
-pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const PATH: &str = "/audio/speech";
 const PCM_SAMPLE_RATE: u32 = 24000;
 const FORMATS: &[&str] = &["mp3", "opus", "aac", "flac", "wav", "pcm"];
 
-/// Typed provider-native options for OpenAI Speech; unknown keys pass through unchanged.
+/// Typed provider-native options for OpenAI Speech. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpenAiSpeechOptions {
+    /// Stream format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_format: Option<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl OpenAiSpeechOptions {
+    /// Set stream format.
     pub fn stream_format(mut self, format: impl Into<String>) -> Self {
         self.stream_format = Some(format.into());
-        self
-    }
-
-    pub fn extra(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extra.insert(key.into(), value.into());
         self
     }
 }
@@ -57,7 +53,10 @@ impl From<OpenAiSpeechOptions> for NativeOptions {
 }
 
 #[derive(Debug, Default)]
-pub struct OpenAiSpeechProtocol;
+pub struct OpenAiSpeechProtocol {
+    /// OpenAI rejects `language`; a host that accepts it sends it.
+    language: bool,
+}
 
 fn supports_sse(model_id: &str) -> bool {
     !matches!(model_id, "tts-1" | "tts-1-hd")
@@ -128,7 +127,7 @@ fn parse_sse_frame(route_id: &str, metadata_key: &str, frame: &str) -> Result<Op
                 None => None,
                 Some(raw_usage) => {
                     let u: WireDoneUsage =
-                        serde_json::from_value(raw_usage.clone()).map_err(|err| {
+                        WireDoneUsage::deserialize(raw_usage).map_err(|err| {
                             AiError::invalid_output(
                                 route_id,
                                 format!("OpenAI Speech sent invalid usage: {err}"),
@@ -179,7 +178,7 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
         let provider = request.model.provider();
         let route = request.model.api().name();
 
-        if request.language.is_some() {
+        if request.language.is_some() && !self.language {
             return Err(AiError::unsupported_for(
                 "media.language",
                 provider,
@@ -195,7 +194,7 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
                 format!("{} does not return timestamps", self.name()),
             ));
         }
-        if let Some(format) = request.format.as_deref()
+        if let Some(format) = request.format.as_ref().map(|f| f.as_str())
             && !FORMATS.contains(&format)
         {
             return Err(AiError::unsupported_for(
@@ -210,7 +209,10 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
         }
 
         let mut body = Map::new();
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         body.insert("input".into(), Value::String(request.text.clone()));
         if let Some(voice) = &request.voice {
             body.insert(
@@ -223,12 +225,18 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
             body.insert("instructions".into(), Value::String(instructions.clone()));
         }
         if let Some(format) = &request.format {
-            body.insert("response_format".into(), Value::String(format.clone()));
+            body.insert(
+                "response_format".into(),
+                Value::String(format.as_str().to_owned()),
+            );
         }
         if let Some(speed) = request.speed
             && let Some(num) = json_number_f64(speed.get())
         {
             body.insert("speed".into(), num);
+        }
+        if let Some(language) = &request.language {
+            body.insert("language".into(), Value::String(language.clone()));
         }
         if mode == MediaMode::Stream && supports_sse(request.model.id()) {
             body.insert("stream_format".into(), Value::String("sse".into()));
@@ -237,7 +245,7 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
         if !request.native.is_empty() {
             deep_merge_json(&mut body, request.native.clone());
         }
-        if let Some(overlay) = &request.http.body {
+        if let Some(overlay) = request.http.body_object()? {
             deep_merge_json(&mut body, overlay.clone());
         }
 
@@ -259,100 +267,161 @@ impl SpeechProtocol for OpenAiSpeechProtocol {
         let route_id = request.model.api().name().to_owned();
         let metadata_key = request.model.metadata_key().to_owned();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<SpeechEvent>>(32);
-        tokio::spawn(async move {
-            let desc = if format == "pcm" {
-                pcm(PcmEncoding::PcmS16le, Some(PCM_SAMPLE_RATE), None)
-            } else {
-                container(&format, None)
-            };
+        let desc = if format == "pcm" {
+            pcm(PcmEncoding::PcmS16le, Some(PCM_SAMPLE_RATE), None)
+        } else {
+            container(&format, None)
+        };
 
-            if sse_mode {
-                let mut state = SseStreamState::Streaming { chunks: Vec::new() };
-                let mut sse = SseStream::new(response.body, SseOptions::default());
-                while let Some(item) = sse.next().await {
-                    let frame = match item {
-                        Ok(ev) => ev.data,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    let decoded = match parse_sse_frame(&route_id, &metadata_key, &frame) {
-                        Ok(f) => f,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    match decoded {
-                        OpenAiSpeechFrame::AudioDelta(chunk) if !chunk.is_empty() => {
-                            match &mut state {
-                                SseStreamState::Streaming { chunks }
-                                | SseStreamState::Done { chunks, .. } => chunks.push(chunk.clone()),
+        if !sse_mode {
+            return pull_raw_audio_stream(response.body, route_id, desc, None, None);
+        }
+
+        struct SseReading {
+            sse: SseStream<crate::transport::TimedBodyStream>,
+            state: SseStreamState,
+            desc: AudioOutputDesc,
+        }
+
+        enum SsePhase {
+            Reading(Box<SseReading>),
+            Done,
+        }
+
+        let driver = (
+            route_id,
+            metadata_key,
+            SsePhase::Reading(Box::new(SseReading {
+                sse: SseStream::new(response.body, SseOptions::default()),
+                state: SseStreamState::Streaming { chunks: Vec::new() },
+                desc,
+            })),
+        );
+
+        SpeechEventStream::new(futures_util::stream::unfold(
+            driver,
+            |(route_id, metadata_key, mut phase)| async move {
+                loop {
+                    match phase {
+                        SsePhase::Done => return None,
+                        SsePhase::Reading(mut st) => match st.sse.next().await {
+                            Some(Ok(ev)) => {
+                                match parse_sse_frame(&route_id, &metadata_key, &ev.data) {
+                                    Ok(OpenAiSpeechFrame::AudioDelta(chunk))
+                                        if !chunk.is_empty() =>
+                                    {
+                                        match &mut st.state {
+                                            SseStreamState::Streaming { chunks }
+                                            | SseStreamState::Done { chunks, .. } => {
+                                                chunks.push(chunk.clone())
+                                            }
+                                        }
+                                        return Some((
+                                            Ok(SpeechEvent::AudioDelta { chunk }),
+                                            (route_id, metadata_key, SsePhase::Reading(st)),
+                                        ));
+                                    }
+                                    Ok(
+                                        OpenAiSpeechFrame::AudioDelta(_)
+                                        | OpenAiSpeechFrame::Unknown,
+                                    ) => {
+                                        phase = SsePhase::Reading(st);
+                                    }
+                                    Ok(OpenAiSpeechFrame::AudioDone(usage)) => {
+                                        let chunks = match st.state {
+                                            SseStreamState::Streaming { chunks }
+                                            | SseStreamState::Done { chunks, .. } => chunks,
+                                        };
+                                        st.state = SseStreamState::Done { chunks, usage };
+                                        phase = SsePhase::Reading(st);
+                                    }
+                                    Err(err) => {
+                                        return Some((
+                                            Err(err),
+                                            (route_id, metadata_key, SsePhase::Done),
+                                        ));
+                                    }
+                                }
                             }
-                            if tx
-                                .send(Ok(SpeechEvent::AudioDelta { chunk }))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                            Some(Err(err)) => {
+                                return Some((Err(err), (route_id, metadata_key, SsePhase::Done)));
                             }
-                        }
-                        OpenAiSpeechFrame::AudioDelta(_) | OpenAiSpeechFrame::Unknown => {}
-                        OpenAiSpeechFrame::AudioDone(usage) => {
-                            let chunks = match state {
-                                SseStreamState::Streaming { chunks }
-                                | SseStreamState::Done { chunks, .. } => chunks,
-                            };
-                            state = SseStreamState::Done { chunks, usage };
-                        }
+                            None => {
+                                let final_event = match st.state {
+                                    SseStreamState::Streaming { .. } => {
+                                        Err(AiError::incomplete_stream(
+                                            "The provider response ended unexpectedly.",
+                                        ))
+                                    }
+                                    SseStreamState::Done { chunks, usage } => finish_audio(
+                                        &route_id,
+                                        chunks,
+                                        st.desc,
+                                        usage.map(|u| *u),
+                                        None,
+                                        None,
+                                    ),
+                                };
+                                return Some((
+                                    final_event,
+                                    (route_id, metadata_key, SsePhase::Done),
+                                ));
+                            }
+                        },
                     }
                 }
-                let final_event = match state {
-                    SseStreamState::Streaming { .. } => Err(AiError::incomplete_stream(
-                        "The provider response ended unexpectedly.",
-                    )),
-                    SseStreamState::Done { chunks, usage } => {
-                        finish_audio(&route_id, chunks, desc, usage.map(|u| *u), None, None)
-                    }
-                };
-                let _ = tx.send(final_event).await;
-            } else {
-                let mut chunks = Vec::new();
-                let mut body_stream = response.body;
-                while let Some(item) = body_stream.next().await {
-                    let chunk = match item {
-                        Ok(b) => b,
-                        Err(err) => {
-                            let _ = tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
-                    if !chunk.is_empty() {
-                        chunks.push(chunk.clone());
-                        if tx
-                            .send(Ok(SpeechEvent::AudioDelta { chunk }))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                let _ = tx
-                    .send(finish_audio(&route_id, chunks, desc, None, None, None))
-                    .await;
-            }
-        });
-
-        SpeechEventStream::new(futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        }))
+            },
+        ))
     }
 }
 
 /// Construct the reusable OpenAI Speech [`Api`].
 pub fn api() -> Api {
-    Api::speech("openai-speech", Arc::new(OpenAiSpeechProtocol))
+    Api::speech("openai-speech", Arc::new(OpenAiSpeechProtocol::default()))
+}
+
+/// The OpenAI Speech [`Api`] for hosts whose `/audio/speech` also takes a `language`.
+pub fn api_with_language() -> Api {
+    Api::speech(
+        "openai-speech",
+        Arc::new(OpenAiSpeechProtocol { language: true }),
+    )
+}
+
+#[cfg(all(test, feature = "opencode", feature = "openai"))]
+mod tests {
+    use serde_json::Value;
+
+    use super::{MediaBody, MediaMode};
+    use crate::api::ApiImpl;
+    use crate::media::speech::SpeechRequest;
+    use crate::providers::{OpenAi, OpenCode};
+    use crate::{AiErrorReason, Model, Result};
+
+    fn encode(model: Model) -> Result<MediaBody> {
+        let ApiImpl::Speech(protocol) = &model.api().implementation else {
+            panic!("{} is not a speech API", model.api().name());
+        };
+        protocol.encode_request(
+            &SpeechRequest::new(model.clone(), "Hola").language("es"),
+            MediaMode::Generate,
+        )
+    }
+
+    #[test]
+    fn sends_a_language_to_zen_which_openai_rejects() {
+        let zen =
+            encode(OpenCode::from_env().speech("gpt-4o-mini-tts")).expect("Zen takes a language");
+        assert_eq!(
+            zen.json_object().and_then(|body| body.get("language")),
+            Some(&Value::from("es"))
+        );
+
+        let openai = encode(OpenAi::from_env().speech("gpt-4o-mini-tts"))
+            .expect_err("OpenAI rejects a language");
+        assert!(matches!(
+            openai.reason(),
+            AiErrorReason::Unsupported { operation, .. } if operation == "media.language"
+        ));
+    }
 }

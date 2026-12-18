@@ -8,9 +8,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::api::{Api, ApiKind};
+use crate::catalog::Catalog;
 use crate::error::{AiError, AiErrorReason, Result};
+use crate::schema::events::CompactionMechanism;
+use crate::schema::ids::{ModelId, ProviderId};
 use crate::schema::options::{
-    Capabilities, Compatibility, HttpOptions, NativeOptions, deep_merge_json,
+    Capabilities, Compatibility, HttpOptions, ModelCost, ModelLimits, ModelModalities,
+    NativeOptions, deep_merge_json,
 };
 use crate::secret::Secret;
 use crate::transport::{BoxFuture, HttpRequest};
@@ -52,14 +56,20 @@ pub trait AuthResolver: Send + Sync {
 pub enum AuthSource {
     /// Read the first non-empty environment variable in `env_vars` when a request is sent.
     Env {
+        /// Env vars.
         env_vars: Vec<String>,
+        /// Header.
         header: String,
+        /// Prefix.
         prefix: Option<String>,
     },
     /// Send a fixed credential supplied by the caller.
     Static {
+        /// Secret.
         secret: Secret,
+        /// Header.
         header: String,
+        /// Prefix.
         prefix: Option<String>,
     },
     /// Custom per-request authenticator run after headers and body are finalized (e.g. SigV4).
@@ -195,10 +205,10 @@ impl AuthSource {
         match self {
             Self::Custom(_) => Ok(None),
             Self::None => match override_key {
-                Some(key) => Ok(Some((
-                    "authorization".into(),
-                    format!("Bearer {}", key.expose()),
-                ))),
+                Some(key) => {
+                    let raw = validate_explicit_key(provider, key)?;
+                    Ok(Some(("authorization".into(), format!("Bearer {raw}"))))
+                }
                 None => Ok(None),
             },
             Self::Static {
@@ -206,10 +216,7 @@ impl AuthSource {
                 header,
                 prefix,
             } => {
-                let raw = override_key.unwrap_or(secret).expose();
-                if raw.trim().is_empty() {
-                    return Err(missing_auth_error(provider, "Explicit API key is empty"));
-                }
+                let raw = validate_explicit_key(provider, override_key.unwrap_or(secret))?;
                 let value = match prefix {
                     Some(p) => format!("{p}{raw}"),
                     None => raw.to_owned(),
@@ -222,11 +229,7 @@ impl AuthSource {
                 prefix,
             } => {
                 let raw = if let Some(key) = override_key {
-                    let v = key.expose();
-                    if v.trim().is_empty() {
-                        return Err(missing_auth_error(provider, "Explicit API key is empty"));
-                    }
-                    v.to_owned()
+                    validate_explicit_key(provider, key)?.to_owned()
                 } else {
                     env_vars
                         .iter()
@@ -270,26 +273,49 @@ impl AuthSource {
     }
 }
 
-fn missing_auth_error(provider: &str, message: impl Into<String>) -> AiError {
-    AiError::new(AiErrorReason::Authentication {
-        message: message.into(),
-        body: None,
-        http: None,
-        code: Some(format!("missing_{provider}_api_key")),
-    })
+pub(crate) fn validate_explicit_key<'a>(provider: &str, secret: &'a Secret) -> Result<&'a str> {
+    if secret.is_placeholder() {
+        return Err(missing_auth_error(
+            provider,
+            "The API key is the \"<redacted>\" placeholder a printed key leaves",
+        ));
+    }
+    let raw = secret.expose();
+    if raw.trim().is_empty() {
+        return Err(missing_auth_error(provider, "Explicit API key is empty"));
+    }
+    Ok(raw)
 }
 
-/// Optional per-model overrides passed to [`Provider::model_with`].
+fn missing_auth_error(provider: &str, message: impl Into<String>) -> AiError {
+    AiError::new(AiErrorReason::Authentication, message.into())
+        .with_code(Some(format!("missing_{provider}_api_key")))
+}
+
+/// Optional per-model overrides passed to [`Provider::try_model_with`].
 #[derive(Debug, Clone, Default)]
 pub struct ModelDefinition {
+    /// Selected API name override.
     pub api: Option<String>,
+    /// Model or route capability flags.
     pub capabilities: Capabilities,
+    /// Provider wire-compatibility adjustments.
+    /// Protocol compatibility overrides for this model.
     pub compatibility: Compatibility,
+    /// HTTP transport overrides (headers, query parameters, timeouts, TLS, raw body overlay).
+    /// Default HTTP overrides applied to requests for this model.
     pub http: HttpOptions,
-    pub native_defaults: NativeOptions,
+    pub(crate) native_defaults: NativeOptions,
+    /// Optional token and context limits from the bundled catalog.
+    pub limits: Option<ModelLimits>,
+    /// Optional pricing metadata from the bundled catalog.
+    pub cost: Option<ModelCost>,
+    /// Supported input and output modalities from the bundled catalog.
+    pub modalities: Option<ModelModalities>,
 }
 
 impl ModelDefinition {
+    /// Select a specific API name on the provider.
     pub fn api(api_name: impl Into<String>) -> Self {
         Self {
             api: Some(api_name.into()),
@@ -297,32 +323,45 @@ impl ModelDefinition {
         }
     }
 
+    /// Set capability flags.
     pub fn capabilities(mut self, capabilities: Capabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
 
+    /// Set wire-compatibility flags.
     pub fn compatibility(mut self, compatibility: Compatibility) -> Self {
         self.compatibility = compatibility;
         self
     }
 
+    /// Set HTTP.
+    /// Merge default HTTP transport overrides into this model definition.
     pub fn http(mut self, http: HttpOptions) -> Self {
-        self.http = http;
+        self.http = self.http.merge(&http);
         self
     }
 
-    pub fn native_defaults(mut self, defaults: NativeOptions) -> Self {
-        deep_merge_json(&mut self.native_defaults, defaults);
+    /// Set default typed per-provider options applied to every language request on this model.
+    pub fn provider_options(
+        mut self,
+        options: impl Into<crate::schema::provider_options::ProviderOptions>,
+    ) -> Self {
+        deep_merge_json(&mut self.native_defaults, options.into().to_wire_map());
+        self
+    }
+
+    /// Set limits.
+    pub fn limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 }
 
-/// Plain model value produced exclusively by a configured [`Provider`].
-#[derive(Debug, Clone)]
-pub struct Model {
-    id: String,
-    provider: String,
+#[derive(Clone)]
+struct ModelInner {
+    id: ModelId,
+    provider: ProviderId,
     api: Api,
     base_url: Option<String>,
     auth: AuthSource,
@@ -334,90 +373,146 @@ pub struct Model {
     compatibility: Compatibility,
     native_defaults: NativeOptions,
     default_top_p: Option<f64>,
+    limits: Option<ModelLimits>,
+    cost: Option<ModelCost>,
+    modalities: Option<ModelModalities>,
 }
 
+impl fmt::Debug for ModelInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelInner")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("api", &self.api)
+            .field(
+                "base_url",
+                &crate::secret::RedactedOptUrl(self.base_url.as_deref()),
+            )
+            .field("auth", &self.auth)
+            .field("metadata_key", &self.metadata_key)
+            .field("headers", &crate::secret::RedactedHeaders(&self.headers))
+            .field("query", &crate::secret::RedactedQuery(&self.query))
+            .field("http", &self.http)
+            .field("capabilities", &self.capabilities)
+            .field("compatibility", &self.compatibility)
+            .field("native_defaults", &self.native_defaults)
+            .field("default_top_p", &self.default_top_p)
+            .field("limits", &self.limits)
+            .field("cost", &self.cost)
+            .field("modalities", &self.modalities)
+            .finish()
+    }
+}
+
+/// Plain model value produced exclusively by a configured provider.
+///
+/// Cheaply cloneable (backed by an `Arc`) so one model handle can be reused across requests.
+#[derive(Debug, Clone)]
+pub struct Model(Arc<ModelInner>);
+
 impl Model {
-    pub fn id(&self) -> &str {
-        &self.id
+    /// Return ID.
+    pub fn id(&self) -> &ModelId {
+        &self.0.id
     }
 
-    pub fn provider(&self) -> &str {
-        &self.provider
+    /// Create the provider provider with default settings.
+    pub fn provider(&self) -> &ProviderId {
+        &self.0.provider
     }
 
+    /// Return kind.
     pub fn kind(&self) -> ApiKind {
-        self.api.kind()
+        self.0.api.kind()
     }
 
+    /// Wire API backing this model.
     pub fn api(&self) -> &Api {
-        &self.api
+        &self.0.api
     }
 
+    /// Return base URL.
     pub fn base_url(&self) -> Option<&str> {
-        self.base_url.as_deref().or_else(|| self.api.base_url())
+        self.0.base_url.as_deref().or_else(|| self.0.api.base_url())
     }
 
+    /// Return auth.
     pub fn auth(&self) -> &AuthSource {
-        &self.auth
+        &self.0.auth
     }
 
+    /// Return metadata key.
     pub fn metadata_key(&self) -> &str {
-        &self.metadata_key
+        &self.0.metadata_key
     }
 
+    /// Return headers.
     pub fn headers(&self) -> &BTreeMap<String, String> {
-        &self.headers
+        &self.0.headers
     }
 
+    /// Return query.
     pub fn query(&self) -> &BTreeMap<String, String> {
-        &self.query
+        &self.0.query
     }
 
+    /// Return HTTP.
     pub fn http(&self) -> &HttpOptions {
-        &self.http
+        &self.0.http
     }
 
+    /// Capability flags for this item.
     pub fn capabilities(&self) -> &Capabilities {
-        &self.capabilities
+        &self.0.capabilities
     }
 
+    /// Wire-compatibility flags for this item.
     pub fn compatibility(&self) -> &Compatibility {
-        &self.compatibility
+        &self.0.compatibility
     }
 
-    pub fn native_defaults(&self) -> &NativeOptions {
-        &self.native_defaults
+    pub(crate) fn native_defaults(&self) -> &NativeOptions {
+        &self.0.native_defaults
     }
 
+    /// Return default top p.
     pub fn default_top_p(&self) -> Option<f64> {
-        self.default_top_p
+        self.0.default_top_p
     }
 
-    /// Return a copy of this model with an updated `base_url`.
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = Some(base_url.into());
-        self
+    /// Return limits.
+    pub fn limits(&self) -> Option<&ModelLimits> {
+        self.0.limits.as_ref()
     }
 
-    /// Return a copy of this model with updated `compatibility`.
-    pub fn with_compatibility(mut self, compatibility: Compatibility) -> Self {
-        self.compatibility = compatibility;
-        self
+    /// Return typed pricing metadata from the bundled catalog, when available.
+    pub fn cost(&self) -> Option<&ModelCost> {
+        self.0.cost.as_ref()
     }
 
-    /// Return a copy of this model with updated `capabilities`.
-    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
-        self.capabilities = capabilities;
+    /// Return modalities.
+    pub fn modalities(&self) -> Option<&ModelModalities> {
+        self.0.modalities.as_ref()
+    }
+
+    /// Whether this model's API supports the requested compaction mechanism.
+    pub fn can_compact(&self, mechanism: CompactionMechanism) -> bool {
+        self.0.api.supports_compaction(mechanism)
+    }
+
+    #[cfg(proto_openai_chat)]
+    pub(crate) fn with_capabilities_internal(mut self, capabilities: Capabilities) -> Self {
+        Arc::make_mut(&mut self.0).capabilities = capabilities;
         self
     }
 
     /// Resolve this model's endpoint path, honoring API path overrides over `default_path`.
     #[cfg(any(feature = "embedding", feature = "decision", feature = "experimental"))]
     pub(crate) fn resolve_path(&self, default_path: &str) -> String {
-        if let Some(ref f) = self.api.overrides.path_fn {
-            return f(&self.id);
+        if let Some(ref f) = self.0.api.overrides.path_fn {
+            return f(&self.0.id);
         }
-        if let Some(ref path) = self.api.overrides.path {
+        if let Some(ref path) = self.0.api.overrides.path {
             return path.clone();
         }
         default_path.to_owned()
@@ -426,68 +521,98 @@ impl Model {
     /// Resolve any API-level maximum batch size override for this model.
     #[cfg(feature = "embedding")]
     pub(crate) fn max_values(&self) -> Option<usize> {
-        self.api
+        self.0
+            .api
             .overrides
             .max_values
             .as_ref()
-            .and_then(|mv| mv(&self.id))
-    }
-
-    /// Return a copy of this model with merged HTTP transport options.
-    pub fn with_http(mut self, http: HttpOptions) -> Self {
-        self.http = self.http.merge(&http);
-        self
-    }
-
-    /// Return a copy of this model with merged native defaults.
-    pub fn with_native_defaults(mut self, defaults: NativeOptions) -> Self {
-        deep_merge_json(&mut self.native_defaults, defaults);
-        self
+            .and_then(|mv| mv(&self.0.id))
     }
 }
 
+type BaseUrlTransform = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// A configured AI provider serving one or more [`Api`]s by [`ApiKind`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Provider {
-    id: String,
+    id: ProviderId,
     default_base_url: Option<String>,
     base_url_override: Option<String>,
+    base_url_transform: Option<BaseUrlTransform>,
     auth: AuthSource,
     metadata_key: Option<String>,
     apis: BTreeMap<ApiKind, Vec<Api>>,
+    catalog: BTreeMap<String, BTreeMap<String, ModelDefinition>>,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
     http: HttpOptions,
     capabilities: Capabilities,
     compatibility: Compatibility,
     native_defaults: NativeOptions,
+    bundled_catalog: Option<Catalog>,
+}
+
+impl fmt::Debug for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field(
+                "default_base_url",
+                &crate::secret::RedactedOptUrl(self.default_base_url.as_deref()),
+            )
+            .field(
+                "base_url_override",
+                &crate::secret::RedactedOptUrl(self.base_url_override.as_deref()),
+            )
+            .field("auth", &self.auth)
+            .field("metadata_key", &self.metadata_key)
+            .field("apis", &self.apis)
+            .field("headers", &crate::secret::RedactedHeaders(&self.headers))
+            .field("query", &crate::secret::RedactedQuery(&self.query))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Provider {
     /// Start defining a new provider (`Provider.make` equivalent).
-    pub fn builder(id: impl Into<String>) -> ProviderBuilder {
+    pub fn builder(id: impl Into<ProviderId>) -> ProviderBuilder {
         ProviderBuilder {
             id: id.into(),
             base_url: None,
+            base_url_transform: None,
             auth: AuthSource::None,
             metadata_key: None,
             apis: BTreeMap::new(),
+            catalog: BTreeMap::new(),
             headers: BTreeMap::new(),
             query: BTreeMap::new(),
             http: HttpOptions::default(),
             capabilities: Capabilities::default(),
             compatibility: Compatibility::default(),
             native_defaults: NativeOptions::new(),
+            bundled_catalog: None,
         }
     }
 
-    pub fn id(&self) -> &str {
+    /// Return ID.
+    pub fn id(&self) -> &ProviderId {
         &self.id
+    }
+
+    /// All model IDs bundled in this provider's models.dev catalog (empty if none).
+    pub fn models(&self) -> Vec<&str> {
+        self.bundled_catalog
+            .as_ref()
+            .map(Catalog::model_ids)
+            .unwrap_or_default()
     }
 
     /// Return a modified copy of this provider with an explicit API key (keeping auth header/prefix).
     pub fn api_key(mut self, key: impl Into<Secret>) -> Self {
         let secret = key.into();
+        if secret.expose().is_empty() {
+            return self;
+        }
         self.auth = replace_secret(self.auth, secret.clone());
         for apis in self.apis.values_mut() {
             for api in apis {
@@ -496,12 +621,6 @@ impl Provider {
                 }
             }
         }
-        self
-    }
-
-    /// Return a modified copy authenticating with an explicit `Authorization: Bearer <token>`.
-    pub fn auth_token(mut self, token: impl Into<Secret>) -> Self {
-        self.auth = AuthSource::bearer(token);
         self
     }
 
@@ -517,25 +636,14 @@ impl Provider {
         self
     }
 
-    /// Return a modified copy merging provider-level default `native` options.
-    pub fn native_defaults(mut self, defaults: NativeOptions) -> Self {
-        deep_merge_json(&mut self.native_defaults, defaults);
-        self
-    }
-
-    /// Return a modified copy inserting one provider-level default `native` entry.
-    pub fn native_default(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<serde_json::Value>,
-    ) -> Self {
-        self.native_defaults.insert(key.into(), value.into());
-        self
-    }
-
     /// Return a modified copy overriding `base_url` across every API served by this provider.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url_override = Some(base_url.into());
+        let raw = base_url.into();
+        let resolved = match &self.base_url_transform {
+            Some(transform) => transform(&raw),
+            None => raw,
+        };
+        self.base_url_override = Some(resolved);
         self
     }
 
@@ -546,34 +654,37 @@ impl Provider {
         self
     }
 
-    /// Return a modified copy merging HTTP transport options.
-    pub fn http(mut self, http: HttpOptions) -> Self {
-        self.http = self.http.merge(&http);
-        self
+    fn default_language_definition(&self, id: &ModelId) -> ModelDefinition {
+        self.bundled_catalog
+            .as_ref()
+            .and_then(|cat| cat.model_definition(id))
+            .map(|mut def| {
+                if let Some(ref api_name) = def.api {
+                    let has_api = self
+                        .apis
+                        .get(&ApiKind::Language)
+                        .is_some_and(|list| list.iter().any(|a| a.name() == api_name));
+                    if !has_api {
+                        def.api = None;
+                    }
+                }
+                def
+            })
+            .unwrap_or_default()
     }
 
-    /// Return a modified copy setting host-level capabilities.
-    pub fn capabilities(mut self, capabilities: Capabilities) -> Self {
-        self.capabilities = capabilities;
-        self
-    }
-
-    /// Return a modified copy setting host-level compatibility flags.
-    pub fn compatibility(mut self, compatibility: Compatibility) -> Self {
-        self.compatibility = compatibility;
-        self
-    }
-
-    /// Build a language [`Model`] on this provider's default (first listed) language API.
-    pub fn model(&self, model_id: impl Into<String>) -> Model {
-        self.model_for_kind(ApiKind::Language, model_id, ModelDefinition::default())
-            .expect("language provider serves at least one language API")
+    /// Build a language [`Model`] on this provider's default (first listed) language API,
+    /// consulting the provider's bundled models.dev catalog when present.
+    pub fn try_model(&self, model_id: impl Into<ModelId>) -> Result<Model> {
+        let id = model_id.into();
+        let definition = self.default_language_definition(&id);
+        self.model_for_kind(ApiKind::Language, id, definition)
     }
 
     /// Build a language [`Model`] selecting an explicit API name and/or overrides.
-    pub fn model_with(
+    pub fn try_model_with(
         &self,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Language, model_id, definition)
@@ -581,16 +692,15 @@ impl Provider {
 
     /// Build a speech [`Model`] on this provider's default speech API.
     #[cfg(feature = "speech")]
-    pub fn speech(&self, model_id: impl Into<String>) -> Model {
+    pub fn try_speech(&self, model_id: impl Into<ModelId>) -> Result<Model> {
         self.model_for_kind(ApiKind::Speech, model_id, ModelDefinition::default())
-            .expect("speech provider serves at least one speech API")
     }
 
     /// Build a speech [`Model`] selecting an explicit API name and/or overrides.
     #[cfg(feature = "speech")]
-    pub fn speech_with(
+    pub fn try_speech_with(
         &self,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Speech, model_id, definition)
@@ -598,82 +708,176 @@ impl Provider {
 
     /// Build a transcription [`Model`] on this provider's default transcription API.
     #[cfg(feature = "transcription")]
-    pub fn transcription(&self, model_id: impl Into<String>) -> Model {
+    pub fn try_transcription(&self, model_id: impl Into<ModelId>) -> Result<Model> {
         self.model_for_kind(ApiKind::Transcription, model_id, ModelDefinition::default())
-            .expect("transcription provider serves at least one transcription API")
     }
 
     /// Build a transcription [`Model`] selecting an explicit API name and/or overrides.
     #[cfg(feature = "transcription")]
-    pub fn transcription_with(
+    pub fn try_transcription_with(
         &self,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Transcription, model_id, definition)
     }
 
     /// Build an embedding [`Model`] on this provider's default embedding API.
-    pub fn embedding(&self, model_id: impl Into<String>) -> Model {
+    #[cfg(feature = "embedding")]
+    pub fn try_embedding(&self, model_id: impl Into<ModelId>) -> Result<Model> {
         self.model_for_kind(ApiKind::Embedding, model_id, ModelDefinition::default())
-            .expect("provider serves at least one embedding API")
     }
 
     /// Build an embedding [`Model`] selecting an explicit API name and/or overrides.
-    pub fn embedding_with(
+    #[cfg(feature = "embedding")]
+    pub fn try_embedding_with(
         &self,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Embedding, model_id, definition)
     }
 
     /// Build a decision [`Model`] on this provider's default decision API.
-    pub fn decision(&self, model_id: impl Into<String>) -> Model {
+    #[cfg(feature = "decision")]
+    pub fn try_decision(&self, model_id: impl Into<ModelId>) -> Result<Model> {
         self.model_for_kind(ApiKind::Decision, model_id, ModelDefinition::default())
-            .expect("provider serves at least one decision API")
     }
 
     /// Build a decision [`Model`] selecting an explicit API name and/or overrides.
-    pub fn decision_with(
+    #[cfg(feature = "decision")]
+    pub fn try_decision_with(
         &self,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Decision, model_id, definition)
     }
 
-    /// Build a [`Model`] for any [`ApiKind`] served by this provider.
-    pub fn model_for_kind(
+    /// Build an image [`Model`] on this provider's default image API.
+    #[cfg(feature = "image")]
+    pub fn try_image(&self, model_id: impl Into<ModelId>) -> Result<Model> {
+        self.model_for_kind(ApiKind::Image, model_id, ModelDefinition::default())
+    }
+
+    /// Build an image [`Model`] selecting an explicit API name and/or overrides.
+    #[cfg(feature = "image")]
+    pub fn try_image_with(
         &self,
-        kind: ApiKind,
-        model_id: impl Into<String>,
+        model_id: impl Into<ModelId>,
         definition: ModelDefinition,
     ) -> Result<Model> {
-        let model_id = model_id.into();
+        self.model_for_kind(ApiKind::Image, model_id, definition)
+    }
+
+    /// Build a video [`Model`] on this provider's default video API.
+    #[cfg(feature = "video")]
+    pub fn try_video(&self, model_id: impl Into<ModelId>) -> Result<Model> {
+        self.model_for_kind(ApiKind::Video, model_id, ModelDefinition::default())
+    }
+
+    /// Build a video [`Model`] selecting an explicit API name and/or overrides.
+    #[cfg(feature = "video")]
+    pub fn try_video_with(
+        &self,
+        model_id: impl Into<ModelId>,
+        definition: ModelDefinition,
+    ) -> Result<Model> {
+        self.model_for_kind(ApiKind::Video, model_id, definition)
+    }
+
+    /// Resolve the default language model on a statically-guaranteed typed built-in provider.
+    #[cfg(any_provider)]
+    pub(crate) fn expect_default_language_model(&self, model_id: impl Into<ModelId>) -> Model {
+        self.try_model(model_id)
+            .expect("typed built-in provider serves at least one language API")
+    }
+
+    /// Resolve a model on a statically-guaranteed modality/API for typed built-in providers.
+    ///
+    /// Dynamic [`Provider`] callers use fallible `try_*` methods; only typed built-in provider
+    /// handles (which only expose modalities/APIs they register) route through this helper.
+    #[cfg(any_provider)]
+    pub(crate) fn expect_model_for_kind(
+        &self,
+        kind: ApiKind,
+        model_id: impl Into<ModelId>,
+        definition: ModelDefinition,
+        context: &'static str,
+    ) -> Model {
+        self.model_for_kind(kind, model_id, definition)
+            .expect(context)
+    }
+
+    /// Build a [`Model`] for any [`ApiKind`] served by this provider.
+    pub(crate) fn model_for_kind(
+        &self,
+        kind: ApiKind,
+        model_id: impl Into<ModelId>,
+        definition: ModelDefinition,
+    ) -> Result<Model> {
+        let model_id: ModelId = model_id.into();
+
         let list = self
             .apis
             .get(&kind)
             .filter(|l| !l.is_empty())
             .ok_or_else(|| {
-                AiError::new(AiErrorReason::ProviderConfiguration {
-                    message: format!("Provider `{}` does not serve any `{kind:?}` API", self.id),
-                    provider: self.id.clone(),
-                })
+                AiError::new(
+                    AiErrorReason::ProviderConfiguration {
+                        provider: self.id.clone(),
+                    },
+                    format!("Provider `{}` does not serve any `{kind:?}` API", self.id),
+                )
             })?;
 
-        let api = match definition.api.as_deref() {
-            Some(name) => list
-                .iter()
-                .find(|a| a.name() == name)
-                .cloned()
-                .ok_or_else(|| {
-                    AiError::new(AiErrorReason::ProviderConfiguration {
-                        message: format!("Provider `{}` does not serve a `{name}` API", self.id),
-                        provider: self.id.clone(),
-                    })
-                })?,
-            None => list[0].clone(),
+        let id: ModelId = model_id;
+        let (definition, api) = match definition.api.as_deref() {
+            Some(name) => {
+                let found = list
+                    .iter()
+                    .find(|a| a.name() == name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        AiError::new(
+                            AiErrorReason::ProviderConfiguration {
+                                provider: self.id.clone(),
+                            },
+                            format!("Provider `{}` does not serve a `{name}` API", self.id),
+                        )
+                    })?;
+                (definition, found)
+            }
+            None => {
+                if let Some((cat_api, cat_def)) = list.iter().find_map(|candidate| {
+                    self.catalog
+                        .get(candidate.name())
+                        .and_then(|models| models.get(id.as_str()))
+                        .map(|def| (candidate.clone(), def.clone()))
+                }) {
+                    let mut native_defaults = cat_def.native_defaults;
+                    deep_merge_json(&mut native_defaults, definition.native_defaults);
+                    let merged = ModelDefinition {
+                        api: Some(cat_api.name().to_owned()),
+                        capabilities: merge_capabilities(
+                            &cat_def.capabilities,
+                            &definition.capabilities,
+                        ),
+                        compatibility: merge_compatibility(
+                            &cat_def.compatibility,
+                            &definition.compatibility,
+                        ),
+                        http: cat_def.http.merge(&definition.http),
+                        native_defaults,
+                        limits: definition.limits.or(cat_def.limits),
+                        cost: definition.cost.or(cat_def.cost),
+                        modalities: definition.modalities.or(cat_def.modalities),
+                    };
+                    (merged, cat_api)
+                } else {
+                    (definition, list[0].clone())
+                }
+            }
         };
 
         let mut headers = self.headers.clone();
@@ -694,7 +898,6 @@ impl Provider {
 
         let http = self.http.merge(&api.overrides.http).merge(&definition.http);
 
-        let id = model_id;
         let api_capabilities = match &api.overrides.model_capabilities {
             Some(resolve) => merge_capabilities(&api.overrides.capabilities, &resolve(&id)),
             None => api.overrides.capabilities.clone(),
@@ -720,6 +923,14 @@ impl Provider {
         deep_merge_json(&mut native_defaults, self.native_defaults.clone());
         deep_merge_json(&mut native_defaults, definition.native_defaults);
 
+        if let Some(msg) = &api.overrides.config_error {
+            return Err(AiError::new(
+                AiErrorReason::ProviderConfiguration {
+                    provider: self.id.clone(),
+                },
+                msg.clone(),
+            ));
+        }
         let base_url = match (&self.base_url_override, &api.overrides.base_url_fn) {
             (Some(explicit), _) => Some(explicit.clone()),
             (None, Some(resolver)) => Some(resolver(&id)?),
@@ -734,7 +945,7 @@ impl Provider {
             .metadata_key
             .clone()
             .or_else(|| self.metadata_key.clone())
-            .unwrap_or_else(|| self.id.clone());
+            .unwrap_or_else(|| self.id.as_str().to_owned());
         let default_top_p = api.overrides.default_top_p;
 
         let auth = match (&api.overrides.auth, &self.auth) {
@@ -783,7 +994,7 @@ impl Provider {
             (None, _) => self.auth.clone(),
         };
 
-        Ok(Model {
+        Ok(Model(Arc::new(ModelInner {
             id,
             provider: self.id.clone(),
             api,
@@ -797,38 +1008,62 @@ impl Provider {
             compatibility,
             native_defaults,
             default_top_p,
-        })
+            limits: definition.limits,
+            cost: definition.cost,
+            modalities: definition.modalities,
+        })))
     }
 }
 
 /// Hand-written builder for registering a [`Provider`].
 pub struct ProviderBuilder {
-    id: String,
+    id: ProviderId,
     base_url: Option<String>,
+    base_url_transform: Option<BaseUrlTransform>,
     auth: AuthSource,
     metadata_key: Option<String>,
     apis: BTreeMap<ApiKind, Vec<Api>>,
+    catalog: BTreeMap<String, BTreeMap<String, ModelDefinition>>,
     headers: BTreeMap<String, String>,
     query: BTreeMap<String, String>,
     http: HttpOptions,
     capabilities: Capabilities,
     compatibility: Compatibility,
     native_defaults: NativeOptions,
+    bundled_catalog: Option<Catalog>,
 }
 
 impl ProviderBuilder {
+    /// Set base URL.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
         self
     }
 
+    #[cfg(feature = "deepinfra")]
+    pub(crate) fn base_url_transform(
+        mut self,
+        transform: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.base_url_transform = Some(Arc::new(transform));
+        self
+    }
+
+    /// Set auth.
     pub fn auth(mut self, auth: AuthSource) -> Self {
         self.auth = auth;
         self
     }
 
+    /// Set metadata key.
     pub fn metadata_key(mut self, key: impl Into<String>) -> Self {
         self.metadata_key = Some(key.into());
+        self
+    }
+
+    #[cfg(feature = "catalog")]
+    pub(crate) fn catalog(mut self, catalog: Catalog) -> Self {
+        self.bundled_catalog = Some(catalog);
         self
     }
 
@@ -838,35 +1073,97 @@ impl ProviderBuilder {
         self
     }
 
+    /// Register a catalog default entry mapping `model_id` to `api_name` (and optional defaults).
+    pub fn catalog_model(
+        mut self,
+        api_name: impl Into<String>,
+        model_id: impl Into<String>,
+        definition: ModelDefinition,
+    ) -> Self {
+        self.catalog
+            .entry(api_name.into())
+            .or_default()
+            .insert(model_id.into(), definition);
+        self
+    }
+
+    /// Set header.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers
             .insert(name.into().to_ascii_lowercase(), value.into());
         self
     }
 
+    /// Set query param.
     pub fn query_param(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.query.insert(name.into(), value.into());
         self
     }
 
+    /// Set HTTP.
     pub fn http(mut self, http: HttpOptions) -> Self {
         self.http = self.http.merge(&http);
         self
     }
 
+    /// Set capability flags.
     pub fn capabilities(mut self, capabilities: Capabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
 
+    /// Set wire-compatibility flags.
     pub fn compatibility(mut self, compatibility: Compatibility) -> Self {
         self.compatibility = compatibility;
         self
     }
 
-    pub fn native_defaults(mut self, defaults: NativeOptions) -> Self {
+    #[cfg(any(
+        feature = "azure",
+        feature = "amazon-bedrock",
+        feature = "google-vertex"
+    ))]
+    pub(crate) fn native_defaults(mut self, defaults: NativeOptions) -> Self {
         deep_merge_json(&mut self.native_defaults, defaults);
         self
+    }
+
+    /// Infallible constructor for statically valid built-in provider definitions.
+    ///
+    /// Debug/test builds verify that no API name is registered twice; user-supplied providers
+    /// should use fallible [`Self::build`].
+    pub(crate) fn build_builtin(self) -> Provider {
+        #[cfg(debug_assertions)]
+        {
+            let mut seen = std::collections::HashSet::new();
+            for apis in self.apis.values() {
+                for api in apis {
+                    debug_assert!(
+                        seen.insert(api.name()),
+                        "{} defines duplicate API name \"{}\"",
+                        self.id,
+                        api.name()
+                    );
+                }
+            }
+        }
+        Provider {
+            id: self.id,
+            default_base_url: self.base_url,
+            base_url_override: None,
+            base_url_transform: self.base_url_transform,
+            auth: self.auth,
+            metadata_key: self.metadata_key,
+            apis: self.apis,
+            catalog: self.catalog,
+            headers: self.headers,
+            query: self.query,
+            http: self.http,
+            capabilities: self.capabilities,
+            compatibility: self.compatibility,
+            native_defaults: self.native_defaults,
+            bundled_catalog: self.bundled_catalog,
+        }
     }
 
     /// Finalize the provider, checking that no API name is registered twice.
@@ -875,38 +1172,25 @@ impl ProviderBuilder {
         for apis in self.apis.values() {
             for api in apis {
                 if !seen.insert(api.name().to_owned()) {
-                    return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-                        message: format!(
-                            "{} defines duplicate API name \"{}\"",
-                            self.id,
-                            api.name()
-                        ),
-                        provider: self.id,
-                    }));
+                    let msg = format!("{} defines duplicate API name \"{}\"", self.id, api.name());
+                    return Err(AiError::new(
+                        AiErrorReason::ProviderConfiguration { provider: self.id },
+                        msg,
+                    ));
                 }
             }
         }
-        Ok(Provider {
-            id: self.id,
-            default_base_url: self.base_url,
-            base_url_override: None,
-            auth: self.auth,
-            metadata_key: self.metadata_key,
-            apis: self.apis,
-            headers: self.headers,
-            query: self.query,
-            http: self.http,
-            capabilities: self.capabilities,
-            compatibility: self.compatibility,
-            native_defaults: self.native_defaults,
-        })
+        Ok(self.build_builtin())
     }
 }
 
 fn merge_capabilities(base: &Capabilities, overlay: &Capabilities) -> Capabilities {
     let tools = match (&base.tools, &overlay.tools) {
         (Some(b), Some(o)) => Some(crate::schema::options::ToolCapabilities {
+            supported: o.supported.or(b.supported),
             strict: o.strict.or(b.strict),
+            choice: o.choice.clone().or_else(|| b.choice.clone()),
+            search: o.search.or(b.search),
             freeform: o.freeform.clone().or_else(|| b.freeform.clone()),
             updates: o.updates.clone().or_else(|| b.updates.clone()),
             async_tools: o.async_tools.or(b.async_tools),
@@ -943,6 +1227,12 @@ fn merge_capabilities(base: &Capabilities, overlay: &Capabilities) -> Capabiliti
             .clone()
             .or_else(|| base.freeform_tools.clone()),
         tools,
+        reasoning: overlay.reasoning.clone().or_else(|| base.reasoning.clone()),
+        cache: overlay.cache.clone().or_else(|| base.cache.clone()),
+        service_tier: overlay
+            .service_tier
+            .clone()
+            .or_else(|| base.service_tier.clone()),
     }
 }
 

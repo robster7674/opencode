@@ -19,18 +19,15 @@ use crate::schema::options::NativeOptions;
 
 const ID: &str = "google-decisions";
 const NAME: &str = "Google Decisions";
-pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const PATH: &str = "/decisions";
 
-/// Typed native options for Google `/decisions`; unknown keys pass through unchanged.
+/// Typed options for Google `/decisions`. Raw JSON wire overrides go through `HttpOptions::body`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoogleDecisionOptions {
     /// Token budget for image and video inputs (`"low"`, `"medium"`, `"high"`, `"ultra_high"`).
     /// `"ultra_high"` applies to images only.
     #[serde(rename = "mediaResolution", skip_serializing_if = "Option::is_none")]
     pub media_resolution: Option<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl From<GoogleDecisionOptions> for NativeOptions {
@@ -112,8 +109,11 @@ impl DecisionProtocol for GoogleDecisionsProtocol {
             }
         }
 
-        let mut body = merge_json_records(&passthrough, request.http.body.as_ref());
-        body.insert("model".into(), Value::String(request.model.id().to_owned()));
+        let mut body = merge_json_records(&passthrough, request.http.body_object()?);
+        body.insert(
+            "model".into(),
+            Value::String(request.model.id().as_str().to_owned()),
+        );
         body.insert("input".into(), Value::Array(blocks));
         body.insert("questions".into(), Value::Object(questions));
         Ok(body)
@@ -128,12 +128,7 @@ impl DecisionProtocol for GoogleDecisionsProtocol {
             )
         })?;
 
-        if parsed.answers.len() != request.questions.len()
-            || !request
-                .questions
-                .iter()
-                .all(|q| parsed.answers.contains_key(q.name()))
-        {
+        if parsed.answers.len() != request.questions.len() {
             return Err(AiError::invalid_output(
                 ID,
                 format!("{NAME} answers do not match the requested questions"),
@@ -141,11 +136,20 @@ impl DecisionProtocol for GoogleDecisionsProtocol {
             ));
         }
 
-        let mut answers = Vec::with_capacity(request.questions.len());
-        for question in &request.questions {
-            let wire = parsed.answers.get(question.name()).expect("checked above");
-            answers.push(system_one::to_answer(question, wire, ID, body)?);
-        }
+        let answers = request
+            .questions
+            .iter()
+            .map(|question| {
+                let wire = parsed.answers.get(question.name()).ok_or_else(|| {
+                    AiError::invalid_output(
+                        ID,
+                        format!("{NAME} answers do not match the requested questions"),
+                        Some(body.to_owned()),
+                    )
+                })?;
+                system_one::to_answer(question, wire, ID, body)
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let usage = parsed.usage.as_ref().map(|u| {
             let input_tokens = u.get("total_input_tokens").and_then(Value::as_u64);
@@ -239,15 +243,17 @@ fn encode_media_part(
         MediaKind::Video => "video",
         _ if lower_mime == "application/pdf" => "document",
         _ => {
-            return Err(AiError::new(AiErrorReason::Unsupported {
-                message: format!(
+            return Err(AiError::new(
+                AiErrorReason::Unsupported {
+                    operation: "decision.media".into(),
+                    provider: Some(request.model.provider().to_owned()),
+                    route: Some(request.model.api().name().to_owned()),
+                },
+                format!(
                     "{NAME} takes images, audio, video and PDFs; got {}",
                     asset.media_type
                 ),
-                operation: "decision.media".into(),
-                provider: Some(request.model.provider().to_owned()),
-                route: Some(request.model.api().name().to_owned()),
-            }));
+            ));
         }
     };
 
