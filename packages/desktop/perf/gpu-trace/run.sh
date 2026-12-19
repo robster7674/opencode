@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Repeatable Metal System Trace experiment for the desktop app's GPU cost (macOS, Apple Silicon).
+#
+#   perf/gpu-trace/run.sh [--runs 3] [--order blocks|interleaved] [--out DIR] [--app "<App>.app"] [--smoke]
+#
+# Per run: launch the app in a sealed scratch profile against your local OpenCode server, record an
+# idle trace, then record a second trace while a scripted prompt streams (`--window-script` types it
+# into the composer and presses Enter). Runs are `patched` (the app as built) and `control`
+# (`OPENCODE_NO_RETAIN_LARGE_DAMAGE=1`). `--order blocks` (default) does all patched runs, then all
+# control runs; `interleaved` alternates them, which cancels thermal and server drift. After the
+# runs, the trace tables are exported and `analyze.py` writes `summary.md` into the output folder.
+#
+# `--smoke` is one short patched run (about two minutes) to check the whole chain first.
+#
+# Before you start: quit other apps that draw (browsers, the installed OpenCode), plug in the
+# charger, leave the machine alone while it runs, keep macOS Reduce motion as you want it for every
+# run (it is logged), and put the sleep/lock screen out of the way (`caffeinate` is used).
+#
+# Environment (all optional):
+#   OC_APP           the .app to run (default: ~/Applications/OpenCode GPU Test.app)
+#   OC_SERVER        server URL, with OC_PASSWORD (default: read from the local service's service.json)
+#   OC_PROJECT       the directory the session opens in (default: ~/oc-gpu-scratch, made if missing)
+#   OC_PROMPT        the prompt text (default: a fixed 40-line, no-tools answer)
+#   SETTLE           seconds from launch to the idle trace (default 30)
+#   IDLE_LEN         idle trace seconds (default 30)
+#   PROMPT_AT        seconds from the first frame to typing the prompt (default 80)
+#   FIRST_FRAME      assumed seconds from launch to the first frame (default 5)
+#   LEAD             seconds the second trace starts before the prompt (default 6)
+#   PROMPT_LEN       second trace seconds (default 45)
+#   KEEP_TRACES=1    keep the .trace bundles (about 150 MB each) after exporting
+set -euo pipefail
+
+RUNS=3
+ORDER=blocks
+SMOKE=0
+OUT=
+APP=${OC_APP:-$HOME/Applications/OpenCode GPU Test.app}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --runs) RUNS=$2; shift 2 ;;
+    --order) ORDER=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --app) APP=$2; shift 2 ;;
+    --smoke) SMOKE=1; shift ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+case "$ORDER" in blocks|interleaved) ;; *) echo "--order is blocks or interleaved" >&2; exit 2 ;; esac
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+SETTLE=${SETTLE:-30}
+IDLE_LEN=${IDLE_LEN:-30}
+PROMPT_AT=${PROMPT_AT:-80}
+FIRST_FRAME=${FIRST_FRAME:-5}
+LEAD=${LEAD:-6}
+PROMPT_LEN=${PROMPT_LEN:-45}
+if [ "$SMOKE" = 1 ]; then
+  RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=35; PROMPT_LEN=25
+fi
+PROJECT=${OC_PROJECT:-$HOME/oc-gpu-scratch}
+PROMPT=${OC_PROMPT:-Without using any tools, write exactly 40 numbered lines. Each line is one short sentence about a different colour.}
+[ -n "$OUT" ] || OUT=$HOME/oc-gpu-trace-$(date +%Y%m%d-%H%M%S)
+
+say() { echo "$(date '+%F %T') $*"; }
+die() { echo "error: $*" >&2; exit 1; }
+now() { python3 -I -c 'import time; print(f"{time.time():.3f}")'; }
+sleep_until() { python3 -I -c 'import sys, time; time.sleep(max(0.0, float(sys.argv[1]) - time.time()))' "$1"; }
+
+# --- preflight ---------------------------------------------------------------------------------
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this needs an Apple Silicon Mac (uname -m: $(uname -m))"
+command -v python3 > /dev/null || die "python3 is needed (Xcode command line tools)"
+xcrun xctrace version > /dev/null 2>&1 || die "xcrun xctrace is not available (install Xcode)"
+[ -d "$APP" ] || die "no app at $APP (build it with apps/desktop/scripts/dev.sh --release, or pass --app)"
+EXE_NAME=${OC_EXE_NAME:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Contents/Info.plist" 2> /dev/null || echo opencode-desktop)}
+[ "$(lipo -archs "$APP/Contents/MacOS/$EXE_NAME")" = arm64 ] || die "$APP is not an arm64 build"
+if pgrep -x "$EXE_NAME" > /dev/null; then die "$EXE_NAME is already running: quit it first, so it neither draws nor shares load"; fi
+
+SERVER=${OC_SERVER:-}
+PASSWORD=${OC_PASSWORD:-}
+if [ -z "$SERVER" ]; then
+  FILE=${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json
+  [ -f "$FILE" ] || die "no local service registration at $FILE: start the background service, or set OC_SERVER and OC_PASSWORD"
+  { read -r SERVER; read -r PASSWORD; } < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["url"]); print(d.get("password") or "")' "$FILE")
+fi
+[ -n "$SERVER" ] || die "no server URL"
+curl -fsS -m 5 -o /dev/null -u "opencode:$PASSWORD" "${SERVER%/}/api/info" || die "the server at $SERVER does not answer /api/info with that password"
+
+if [ ! -d "$PROJECT/.git" ]; then
+  mkdir -p "$PROJECT"
+  (cd "$PROJECT" && git init -q && echo "Scratch project for GPU trace runs." > README.md && git add README.md &&
+    git -c user.name=gpu-trace -c user.email=gpu-trace@example.invalid commit -q -m "scratch")
+fi
+
+mkdir -p "$OUT"
+LOG=$OUT/run.log
+exec > >(tee -a "$LOG") 2>&1
+say "output: $OUT"
+say "app: $APP ($(lipo -archs "$APP/Contents/MacOS/$EXE_NAME")), server: $SERVER, project: $PROJECT"
+say "order: $ORDER, runs per condition: $RUNS, smoke: $SMOKE"
+say "timing: settle ${SETTLE}s, idle ${IDLE_LEN}s, prompt at ${PROMPT_AT}s after first frame (assumed ${FIRST_FRAME}s after launch), second trace starts ${LEAD}s earlier and lasts ${PROMPT_LEN}s"
+say "reduce motion: $(defaults read com.apple.universalaccess reduceMotion 2> /dev/null || echo unknown), power: $(pmset -g ps | head -1), low power mode: $(pmset -g | awk '/lowpowermode/ {print $2}')"
+say "display: $(system_profiler SPDisplaysDataType 2> /dev/null | awk '/Resolution/ {print; exit}' | sed 's/^ *//')"
+pmset -g ps | grep -q 'AC Power' || say "WARNING: on battery: GPU clocks differ, plug in the charger"
+caffeinate -dis -w $$ &
+
+# --- one run -----------------------------------------------------------------------------------
+trace() { # <bundle> <seconds>
+  xcrun xctrace record --template 'Metal System Trace' --all-processes --time-limit "${2}s" --output "$1" > "$1.log" 2>&1
+}
+
+footprint_sample() { # <run dir> <name> <pid>
+  footprint -p "$3" > "$1/fp-$2.txt" 2>&1 || true
+}
+
+run_one() { # <index> <condition>
+  local idx=$1 cond=$2 dir root script pid t0 idle_at prompt_at envs
+  dir=$OUT/$(printf 'r%02d-%s' "$idx" "$cond")
+  mkdir -p "$dir"
+  root=$(mktemp -d -t oc-gpu)
+  mkdir -p "$root/home" "$root/tmp" "$root/xdg/config/opencode" "$root/xdg/state" "$root/xdg/data" "$root/xdg/cache"
+  script=$dir/window-script.json
+  PROMPT="$PROMPT" PROMPT_AT="$PROMPT_AT" python3 -I -c '
+import json, os
+at, text = float(os.environ["PROMPT_AT"]), os.environ["PROMPT"]
+every = 0.01
+enter = at + 0.4 + len(text) * every + 0.6
+events = [
+    {"t": 0.5, "type": "mark", "name": "ready"},
+    {"t": at, "type": "tap", "key": "prompt"},
+    {"t": at + 0.4, "type": "type", "text": text, "every": every},
+    {"t": enter, "type": "key", "name": "Enter"},
+    {"t": enter + 1.0, "type": "mark", "name": "sent"},
+]
+print(json.dumps({"events": events}, indent=2))' > "$script"
+
+  # Everything the app writes is under the scratch root, as the PGO trainer does (pgo-train-macos.sh).
+  envs=(RUNE_DIRS_ROOT="$root" OPENCODE_RUNE_HOME="$root" HOME="$root/home" TMPDIR="$root/tmp"
+    XDG_CONFIG_HOME="$root/xdg/config" XDG_STATE_HOME="$root/xdg/state" XDG_DATA_HOME="$root/xdg/data"
+    XDG_CACHE_HOME="$root/xdg/cache" OPENCODE_CONFIG_DIR="$root/xdg/config/opencode" OPENCODE_RUNE_OTEL=0
+    OPENCODE_BROWSER_MOCK_KEYCHAIN=1 OPENCODE_RUNE_HOLD_UPDATER_DORMANT=1 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    OPENCODE_SERVER_PASSWORD="$PASSWORD")
+  [ "$cond" != control ] || envs+=(OPENCODE_NO_RETAIN_LARGE_DAMAGE=1)
+  local flags=() e
+  for e in "${envs[@]}"; do flags+=(--env "$e"); done
+
+  say "run $idx ($cond): launching"
+  : > "$dir/app.log"; : > "$dir/app.err"
+  t0=$(now)
+  open -n -a "$APP" "${flags[@]}" --stdout "$dir/app.log" --stderr "$dir/app.err" \
+    --args --server "$SERVER" --directory "$PROJECT" --window-script "$script"
+  pid=
+  for _ in $(seq 1 60); do
+    # `open` has the same arguments, so take the process whose executable is the app's.
+    for p in $(pgrep -f -- "--window-script $script" || true); do
+      case "$(ps -o comm= -p "$p" 2> /dev/null)" in *"$EXE_NAME") pid=$p ;; esac
+    done
+    [ -z "$pid" ] || break
+    sleep 0.5
+  done
+  [ -n "$pid" ] || { echo "run $idx: the app did not start" >&2; return 1; }
+  say "run $idx ($cond): pid $pid"
+
+  sleep_until "$(python3 -I -c "print($t0 + $SETTLE)")"
+  idle_at=$(now)
+  say "run $idx ($cond): idle trace ${IDLE_LEN}s"
+  trace "$dir/idle.trace" "$IDLE_LEN" || echo "idle trace failed, see $dir/idle.trace.log" >&2
+  footprint_sample "$dir" idle "$pid"
+
+  sleep_until "$(python3 -I -c "print($t0 + $PROMPT_AT + $FIRST_FRAME - $LEAD)")"
+  prompt_at=$(now)
+  say "run $idx ($cond): prompt trace ${PROMPT_LEN}s (the prompt is typed about ${LEAD}s in)"
+  trace "$dir/prompt.trace" "$PROMPT_LEN" &
+  local tpid=$!
+  sleep_until "$(python3 -I -c "print($prompt_at + $LEAD + 12)")"
+  footprint_sample "$dir" streaming "$pid"
+  wait "$tpid" || echo "prompt trace failed, see $dir/prompt.trace.log" >&2
+  footprint_sample "$dir" after "$pid"
+
+  kill "$pid" 2> /dev/null || true
+  for _ in $(seq 1 20); do kill -0 "$pid" 2> /dev/null || break; sleep 0.5; done
+  kill -9 "$pid" 2> /dev/null || true
+  rm -rf "$root"
+
+  IDX=$idx COND=$cond PID=$pid T0=$t0 IDLE_AT=$idle_at PROMPT_AT_EPOCH=$prompt_at python3 -I -c '
+import json, os
+e = os.environ
+print(json.dumps({"run": int(e["IDX"]), "cond": e["COND"], "pid": int(e["PID"]), "launch_epoch": float(e["T0"]),
+                  "idle_trace_epoch": float(e["IDLE_AT"]), "prompt_trace_epoch": float(e["PROMPT_AT_EPOCH"])}))' > "$dir/meta.json"
+  export_run "$dir"
+}
+
+export_run() { # <run dir>
+  local dir=$1 kind
+  for kind in idle prompt; do
+    [ -d "$dir/$kind.trace" ] || continue
+    say "exporting $dir/$kind.trace"
+    xcrun xctrace export --input "$dir/$kind.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]' --output "$dir/$kind-gpu.xml" > /dev/null 2>&1 || true
+    xcrun xctrace export --input "$dir/$kind.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-application-command-buffer-submissions"]' --output "$dir/$kind-cb.xml" > /dev/null 2>&1 || true
+    if grep -q '<row>' "$dir/$kind-gpu.xml" 2> /dev/null && [ "${KEEP_TRACES:-0}" != 1 ]; then rm -rf "$dir/$kind.trace"; fi
+  done
+}
+
+# --- the plan ----------------------------------------------------------------------------------
+PLAN=()
+if [ "$SMOKE" = 1 ]; then
+  PLAN=(patched)
+elif [ "$ORDER" = blocks ]; then
+  for _ in $(seq 1 "$RUNS"); do PLAN+=(patched); done
+  for _ in $(seq 1 "$RUNS"); do PLAN+=(control); done
+else
+  for _ in $(seq 1 "$RUNS"); do PLAN+=(patched control); done
+fi
+
+i=0
+for cond in "${PLAN[@]}"; do
+  i=$((i + 1))
+  run_one "$i" "$cond" || say "run $i ($cond) failed, continuing"
+done
+
+say "analysing"
+python3 -I "$HERE/analyze.py" "$OUT" > "$OUT/summary.txt" || say "analysis failed: see the exports in $OUT"
+(cd "$OUT" && zip -q -r results.zip summary.md summary.json run.log r*/meta.json r*/timeline-*.csv r*/fp-*.txt r*/window-script.json 2> /dev/null || true)
+say "done: $OUT/summary.md and $OUT/results.zip (send me results.zip, or paste summary.md)"
