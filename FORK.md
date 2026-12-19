@@ -22,7 +22,12 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
   paired browser and device (the simple option from upstream anomalyco/opencode#63142). It asks first; `--yes` skips
   the prompt. Revoking a single device is tracked in #3.
 
-- **Large-window partial redraws on Apple Silicon** (#8): the desktop app calls Rune's `App::retain_large_damage(true)`,
-  so windows over 8 MiB (any Retina window over ~2.1 MP) keep partial redraws instead of drawing whole every frame, for
-  ~14-16 MiB more framebuffer. Set `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1` to get Rune's default back. Experimental: added to
-  test whether whole-window redraws explain the GPU load measured on an M1 Pro; remove it if the trace says otherwise.
+- **Large-window partial redraws on Apple Silicon** (#8, #10): the desktop app calls Rune's `App::retain_large_damage(true)`,
+  so windows whose retained frame texture is over 8 MiB (any Retina window over ~2.1 MP) can redraw partially instead of
+  drawing every frame whole. While drawing it costs the retained texture, 21-41 MiB on a full Retina window (Rune's
+  estimate); Rune releases it at rest. Set `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1` to get Rune's default back.
+
+  Measured on an M1 Pro, maximized window, Metal System Trace, patch off against on: 0 of 1,545 frames cost under 3 ms
+  without it, 33% of 787 frames cost under 1 ms with it, and total GPU time fell by about 78% (10.1 s to 2.2 s in 30 s).
+  Frames at matching frame rates cost about half as much (7.2 to 3.7 ms at 30 fps), so many frames are still drawn whole;
+  the cause is not yet known. The two runs did not do identical work.
