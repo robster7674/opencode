@@ -23,11 +23,12 @@ EXPENSIVE_MS = 3.0
 
 
 def main(out):
-    runs = sorted(p for p in out.glob("r*") if (p / "meta.json").is_file())
-    if not runs:
+    runs = sorted(p for p in out.glob("r*") if p.is_dir())
+    if not any((p / "meta.json").is_file() for p in runs):
         sys.exit(f"no r*/meta.json under {out}")
     results = [analyse_run(run) for run in runs]
-    summary = {"runs": results, "conditions": {c: condition(results, c) for c in sorted({r["cond"] for r in results})}}
+    present = {r["cond"] for r in results}
+    summary = {"runs": results, "conditions": {c: condition(results, c) for c in ("patched", "control") if c in present}}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     md = render(summary)
     (out / "summary.md").write_text(md)
@@ -35,8 +36,13 @@ def main(out):
 
 
 def analyse_run(run):
+    if not (run / "meta.json").is_file():
+        failed = run / "FAILED"
+        return {"run": run.name, "cond": run.name.split("-", 1)[1], "pid": None, "notes": ["FAILED: " + (failed.read_text().strip() if failed.is_file() else "no meta.json")], "footprint": {}, "failed": True}
     meta = json.loads((run / "meta.json").read_text())
     result = {"run": run.name, "cond": meta["cond"], "pid": meta["pid"], "notes": []}
+    if meta.get("prompt_trace_late_s", 0) > 1:
+        result["notes"].append(f"the prompt trace started {meta['prompt_trace_late_s']} s later than planned")
     for kind in ("idle", "prompt"):
         gpu, cb = run / f"{kind}-gpu.xml", run / f"{kind}-cb.xml"
         if not gpu.is_file():
@@ -51,15 +57,15 @@ def analyse_run(run):
 
 
 def read_frames(path, pid):
-    """Per frame of the app: (start ns, GPU fragment ms, vertex ms); plus the trace's length in s."""
+    """Per frame of the app: (start ns, GPU fragment ms); plus the trace's length in s."""
     tag = f"({pid})"
-    process, text, duration, frame, channel = {}, {}, {}, {}, {}
+    process, text, channel = {}, {}, {}
     frames, lo, hi = {}, None, 0
     for _, el in ET.iterparse(path, events=("end",)):
         i = el.get("id")
         if el.tag == "process" and i:
             process[i] = el.get("fmt")
-        elif i and el.text and el.tag in ("start-time", "duration"):
+        elif i and el.text and el.tag in ("start-time", "duration", "gpu-frame-number"):
             text[i] = el.text
         elif el.tag == "gpu-channel-name" and i:
             channel[i] = el.text
@@ -71,15 +77,15 @@ def read_frames(path, pid):
             hi = max(hi, start + dur)
             name = k[2].text if k[2].get("id") else channel.get(k[2].get("ref"))
             who = next((x.get("fmt") if x.get("id") else process.get(x.get("ref")) for x in k[4:] if x.tag == "process"), None)
-            if who and who.endswith(tag):
-                number = k[3].get("fmt") or k[3].get("ref")
-                f = frames.setdefault(number, [start, 0.0, 0.0])
+            if who and who.endswith(tag) and name == "Fragment":
+                number = value(k[3])  # a repeated frame number is a `ref` to its first element
+                f = frames.setdefault(number, [start, 0.0])
                 f[0] = min(f[0], start)
-                f[1 if name == "Fragment" else 2] += dur / 1e6
+                f[1] += dur / 1e6
             el.clear()
     if lo is None:
         return [], 0.0
-    return sorted((f[0] - lo, f[1], f[2]) for f in frames.values()), (hi - lo) / 1e9
+    return sorted((f[0] - lo, f[1]) for f in frames.values()), (hi - lo) / 1e9
 
 
 def count_cb(path, pid):
@@ -102,7 +108,7 @@ def trace_stats(frames, seconds, run, kind, cb, pid, notes):
         if abs(n - len(frames)) > max(2, 0.02 * len(frames)):
             notes.append(f"{kind}: {len(frames)} frames but {n} command buffers")
     per_second = {}
-    for start, frag, vert in frames:
+    for start, frag in frames:
         s = per_second.setdefault(int(start / 1e9), [0, 0.0])
         s[0] += 1
         s[1] += frag
@@ -160,7 +166,7 @@ def category(text, name):
 
 
 def condition(results, cond):
-    mine = [r for r in results if r["cond"] == cond]
+    mine = [r for r in results if r["cond"] == cond and not r.get("failed")]
     metrics = {}
     for kind, part in (("idle", "whole"), ("prompt", "whole"), ("prompt", "active")):
         rows = [r[kind][part] for r in mine if kind in r and part in r[kind] and r[kind][part]["frames"]]
@@ -176,7 +182,7 @@ def render(summary):
     lines = ["# GPU trace summary", ""]
     for r in summary["runs"]:
         lines.append(f"- {r['run']} ({r['cond']}, pid {r['pid']}): " + ("; ".join(r["notes"]) or "ok"))
-    lines += ["", "Per condition: mean (min to max) over runs.", "", "| metric | " + " | ".join(conds) + " |" + (" ratio |" if len(conds) == 2 else ""), "|---|" + "---|" * len(conds) + ("---|" if len(conds) == 2 else "")]
+    lines += ["", "Per condition: mean (min to max) over runs.", "", "| metric | " + " | ".join(conds) + " |" + (" control / patched |" if len(conds) == 2 else ""), "|---|" + "---|" * len(conds) + ("---|" if len(conds) == 2 else "")]
     keys = sorted({k for c in summary["conditions"].values() for k in c})
     for k in keys:
         cells, means = [], []
@@ -185,15 +191,15 @@ def render(summary):
             means.append(m["mean"] if m else None)
             cells.append(f"{m['mean']} ({m['min']} to {m['max']}, n={m['n']})" if m else "")
         ratio = " |" if len(conds) == 2 else ""
-        if len(conds) == 2 and all(means) and means[1]:
-            ratio = f" {means[0] / means[1]:.2f} ({conds[0]} / {conds[1]}) |"
+        if len(conds) == 2 and all(means):
+            ratio = f" {means[1] / means[0]:.2f} |"
         lines.append(f"| {k} | " + " | ".join(cells) + " |" + ratio)
-    lines += ["", "## Per run", "", "| run | cond | trace | frames | fps | fragment ms/s | ms/frame mean | median | under 1 ms | 3 ms or more |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "## Per run", "", "| run | cond | trace | frames | fps | fragment ms/s | ms/frame mean | median | p90 | under 1 ms | 3 ms or more |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in summary["runs"]:
         for kind, part in (("idle", "whole"), ("prompt", "whole"), ("prompt", "active")):
             s = r.get(kind, {}).get(part)
             if s and s["frames"]:
-                lines.append(f"| {r['run']} | {r['cond']} | {kind}/{part} | {s['frames']} | {s['fps']} | {s['fragment_ms_per_s']} | {s['frame_ms_mean']} | {s['frame_ms_median']} | {s['share_under_1ms']:.0%} | {s['share_3ms_or_more']:.0%} |")
+                lines.append(f"| {r['run']} | {r['cond']} | {kind}/{part} | {s['frames']} | {s['fps']} | {s['fragment_ms_per_s']} | {s['frame_ms_mean']} | {s['frame_ms_median']} | {s['frame_ms_p90']} | {s['share_under_1ms']:.0%} | {s['share_3ms_or_more']:.0%} |")
     lines += ["", "## Footprint (`footprint -p <app>`)", "", "| run | cond | sample | total | IOSurface | IOAccelerator |", "|---|---|---|---|---|---|"]
     for r in summary["runs"]:
         for name, f in r["footprint"].items():

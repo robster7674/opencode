@@ -23,7 +23,7 @@
 #   OC_PROMPT        the prompt text (default: a fixed 40-line, no-tools answer)
 #   SETTLE           seconds from launch to the idle trace (default 30)
 #   IDLE_LEN         idle trace seconds (default 30)
-#   PROMPT_AT        seconds from the first frame to typing the prompt (default 80)
+#   PROMPT_AT        seconds from the first frame to typing the prompt (default 90)
 #   FIRST_FRAME      assumed seconds from launch to the first frame (default 5)
 #   LEAD             seconds the second trace starts before the prompt (default 6)
 #   PROMPT_LEN       second trace seconds (default 45)
@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --app) APP=$2; shift 2 ;;
     --smoke) SMOKE=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -51,12 +51,12 @@ case "$ORDER" in blocks|interleaved) ;; *) echo "--order is blocks or interleave
 HERE=$(cd "$(dirname "$0")" && pwd)
 SETTLE=${SETTLE:-30}
 IDLE_LEN=${IDLE_LEN:-30}
-PROMPT_AT=${PROMPT_AT:-80}
+PROMPT_AT=${PROMPT_AT:-90}
 FIRST_FRAME=${FIRST_FRAME:-5}
 LEAD=${LEAD:-6}
 PROMPT_LEN=${PROMPT_LEN:-45}
 if [ "$SMOKE" = 1 ]; then
-  RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=35; PROMPT_LEN=25
+  RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=45; PROMPT_LEN=25
 fi
 PROJECT=${OC_PROJECT:-$HOME/oc-gpu-scratch}
 PROMPT=${OC_PROMPT:-Without using any tools, write exactly 40 numbered lines. Each line is one short sentence about a different colour.}
@@ -84,7 +84,7 @@ if [ -z "$SERVER" ]; then
   { read -r SERVER; read -r PASSWORD; } < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["url"]); print(d.get("password") or "")' "$FILE")
 fi
 [ -n "$SERVER" ] || die "no server URL"
-curl -fsS -m 5 -o /dev/null -u "opencode:$PASSWORD" "${SERVER%/}/api/info" || die "the server at $SERVER does not answer /api/info with that password"
+printf 'user = "opencode:%s"\n' "$PASSWORD" | curl -fsS -m 5 -o /dev/null -K - "${SERVER%/}/api/info" || die "the server at $SERVER does not answer /api/info with that password"
 
 if [ ! -d "$PROJECT/.git" ]; then
   mkdir -p "$PROJECT"
@@ -93,6 +93,7 @@ if [ ! -d "$PROJECT/.git" ]; then
 fi
 
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 LOG=$OUT/run.log
 exec > >(tee -a "$LOG") 2>&1
 say "output: $OUT"
@@ -104,6 +105,22 @@ say "display: $(system_profiler SPDisplaysDataType 2> /dev/null | awk '/Resoluti
 pmset -g ps | grep -q 'AC Power' || say "WARNING: on battery: GPU clocks differ, plug in the charger"
 caffeinate -dis -w $$ &
 
+# --- cleanup -----------------------------------------------------------------------------------
+CUR_PID=
+CUR_ROOT=
+cleanup() {
+  if [ -n "$CUR_PID" ] && kill -0 "$CUR_PID" 2> /dev/null; then
+    kill "$CUR_PID" 2> /dev/null || true
+    sleep 1
+    kill -9 "$CUR_PID" 2> /dev/null || true
+  fi
+  [ -z "$CUR_ROOT" ] || rm -rf "$CUR_ROOT"
+  CUR_PID=
+  CUR_ROOT=
+}
+trap 'cleanup; exit 130' INT TERM
+trap cleanup EXIT
+
 # --- one run -----------------------------------------------------------------------------------
 trace() { # <bundle> <seconds>
   xcrun xctrace record --template 'Metal System Trace' --all-processes --time-limit "${2}s" --output "$1" > "$1.log" 2>&1
@@ -114,10 +131,12 @@ footprint_sample() { # <run dir> <name> <pid>
 }
 
 run_one() { # <index> <condition>
-  local idx=$1 cond=$2 dir root script pid t0 idle_at prompt_at envs
+  local idx=$1 cond=$2 dir root script pid t0 idle_at prompt_at planned late envs pattern
   dir=$OUT/$(printf 'r%02d-%s' "$idx" "$cond")
   mkdir -p "$dir"
+  if pgrep -x "$EXE_NAME" > /dev/null; then die "$EXE_NAME is still running before run $idx: quit it and start again"; fi
   root=$(mktemp -d -t oc-gpu)
+  CUR_ROOT=$root
   mkdir -p "$root/home" "$root/tmp" "$root/xdg/config/opencode" "$root/xdg/state" "$root/xdg/data" "$root/xdg/cache"
   script=$dir/window-script.json
   PROMPT="$PROMPT" PROMPT_AT="$PROMPT_AT" python3 -I -c '
@@ -150,15 +169,17 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   open -n -a "$APP" "${flags[@]}" --stdout "$dir/app.log" --stderr "$dir/app.err" \
     --args --server "$SERVER" --directory "$PROJECT" --window-script "$script"
   pid=
+  pattern=$(printf '%s' "--window-script $script" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
   for _ in $(seq 1 60); do
     # `open` has the same arguments, so take the process whose executable is the app's.
-    for p in $(pgrep -f -- "--window-script $script" || true); do
+    for p in $(pgrep -f -- "$pattern" || true); do
       case "$(ps -o comm= -p "$p" 2> /dev/null)" in *"$EXE_NAME") pid=$p ;; esac
     done
     [ -z "$pid" ] || break
     sleep 0.5
   done
-  [ -n "$pid" ] || { echo "run $idx: the app did not start" >&2; return 1; }
+  [ -n "$pid" ] || { echo "the app did not start" | tee "$dir/FAILED" >&2; cleanup; return 1; }
+  CUR_PID=$pid
   say "run $idx ($cond): pid $pid"
 
   sleep_until "$(python3 -I -c "print($t0 + $SETTLE)")"
@@ -167,8 +188,11 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   trace "$dir/idle.trace" "$IDLE_LEN" || echo "idle trace failed, see $dir/idle.trace.log" >&2
   footprint_sample "$dir" idle "$pid"
 
-  sleep_until "$(python3 -I -c "print($t0 + $PROMPT_AT + $FIRST_FRAME - $LEAD)")"
+  planned=$(python3 -I -c "print($t0 + $PROMPT_AT + $FIRST_FRAME - $LEAD)")
+  sleep_until "$planned"
   prompt_at=$(now)
+  late=$(python3 -I -c "print(round(max(0.0, $prompt_at - $planned), 1))")
+  python3 -I -c "import sys; sys.exit(0 if $late <= 1 else 1)" || say "WARNING: the prompt trace starts ${late}s late (the idle trace ran long): raise PROMPT_AT"
   say "run $idx ($cond): prompt trace ${PROMPT_LEN}s (the prompt is typed about ${LEAD}s in)"
   trace "$dir/prompt.trace" "$PROMPT_LEN" &
   local tpid=$!
@@ -179,14 +203,13 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
 
   kill "$pid" 2> /dev/null || true
   for _ in $(seq 1 20); do kill -0 "$pid" 2> /dev/null || break; sleep 0.5; done
-  kill -9 "$pid" 2> /dev/null || true
-  rm -rf "$root"
+  cleanup
 
-  IDX=$idx COND=$cond PID=$pid T0=$t0 IDLE_AT=$idle_at PROMPT_AT_EPOCH=$prompt_at python3 -I -c '
+  IDX=$idx COND=$cond PID=$pid T0=$t0 IDLE_AT=$idle_at PROMPT_AT_EPOCH=$prompt_at LATE=$late python3 -I -c '
 import json, os
 e = os.environ
 print(json.dumps({"run": int(e["IDX"]), "cond": e["COND"], "pid": int(e["PID"]), "launch_epoch": float(e["T0"]),
-                  "idle_trace_epoch": float(e["IDLE_AT"]), "prompt_trace_epoch": float(e["PROMPT_AT_EPOCH"])}))' > "$dir/meta.json"
+                  "idle_trace_epoch": float(e["IDLE_AT"]), "prompt_trace_epoch": float(e["PROMPT_AT_EPOCH"]), "prompt_trace_late_s": float(e["LATE"])}))' > "$dir/meta.json"
   export_run "$dir"
 }
 
