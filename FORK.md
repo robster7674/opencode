@@ -31,3 +31,6 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
   without it, 33% of 787 frames cost under 1 ms with it, and total GPU time fell by about 78% (10.1 s to 2.2 s in 30 s).
   Frames at matching frame rates cost about half as much (7.2 to 3.7 ms at 30 fps), so many frames are still drawn whole;
   the cause is not yet known. The two runs did not do identical work.
+
+- **GPU trace harness** (#11): `packages/desktop/perf/gpu-trace/` runs repeatable Metal System Trace experiments
+  (patched against `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1`) on a Mac and summarises them. Tooling only; no app behaviour.
