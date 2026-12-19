@@ -21,3 +21,8 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
 - **`opencode unpair`** (#2): rotates the background service password and restarts the service, which signs out every
   paired browser and device (the simple option from upstream anomalyco/opencode#63142). It asks first; `--yes` skips
   the prompt. Revoking a single device is tracked in #3.
+
+- **Large-window partial redraws on Apple Silicon** (#8): the desktop app calls Rune's `App::retain_large_damage(true)`,
+  so windows over 8 MiB (any Retina window over ~2.1 MP) keep partial redraws instead of drawing whole every frame, for
+  ~14-16 MiB more framebuffer. Set `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1` to get Rune's default back. Experimental: added to
+  test whether whole-window redraws explain the GPU load measured on an M1 Pro; remove it if the trace says otherwise.

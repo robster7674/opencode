@@ -439,6 +439,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
         .ambient_fps(AMBIENT_FPS)
         .reveal_fps(REVEAL_FPS)
         .unfocused_fps(UNFOCUSED_FPS)
+        .retain_large_damage(std::env::var_os("OPENCODE_NO_RETAIN_LARGE_DAMAGE").is_none()) // Apple Silicon draws windows over 8 MiB whole every frame otherwise
         // Windows: opt into Rune's drag-only synchronized resize path so top/left-edge drags
         // keep text anchored instead of lurching and right/bottom expansion stays in step with
         // the border instead of exposing a black gap (`RUNE_RESIZE_SYNC=0` stays an
