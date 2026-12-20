@@ -40,7 +40,7 @@ def analyse_run(run):
         failed = run / "FAILED"
         return {"run": run.name, "cond": run.name.split("-", 1)[1], "pid": None, "notes": ["FAILED: " + (failed.read_text().strip() if failed.is_file() else "no meta.json")], "footprint": {}, "failed": True}
     meta = json.loads((run / "meta.json").read_text())
-    result = {"run": run.name, "cond": meta["cond"], "pid": meta["pid"], "notes": []}
+    result = {"run": run.name, "cond": meta["cond"], "pid": meta["pid"], "model_filter": meta.get("model_filter") or "server default", "notes": []}
     if meta.get("prompt_trace_late_s", 0) > 1:
         result["notes"].append(f"the prompt trace started {meta['prompt_trace_late_s']} s later than planned")
     for kind in ("idle", "prompt"):
@@ -181,7 +181,7 @@ def render(summary):
     conds = list(summary["conditions"])
     lines = ["# GPU trace summary", ""]
     for r in summary["runs"]:
-        lines.append(f"- {r['run']} ({r['cond']}, pid {r['pid']}): " + ("; ".join(r["notes"]) or "ok"))
+        lines.append(f"- {r['run']} ({r['cond']}, pid {r['pid']}, model: {r.get('model_filter', '?')}): " + ("; ".join(r["notes"]) or "ok"))
     lines += ["", "Per condition: mean (min to max) over runs.", "", "| metric | " + " | ".join(conds) + " |" + (" control / patched |" if len(conds) == 2 else ""), "|---|" + "---|" * len(conds) + ("---|" if len(conds) == 2 else "")]
     keys = sorted({k for c in summary["conditions"].values() for k in c})
     for k in keys:
