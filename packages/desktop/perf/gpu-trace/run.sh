@@ -110,7 +110,7 @@ LOG=$OUT/run.log
 exec > >(tee -a "$LOG") 2>&1
 say "output: $OUT"
 say "app: $APP ($(lipo -archs "$APP/Contents/MacOS/$EXE_NAME")), server: $SERVER, project: $PROJECT"
-say "order: $ORDER, runs per condition: $RUNS, smoke: $SMOKE"
+say "order: $ORDER, runs per condition: $RUNS, smoke: $SMOKE, model: ${MODEL:-the server default}"
 say "timing: settle ${SETTLE}s, idle ${IDLE_LEN}s, prompt at ${PROMPT_AT}s after first frame (assumed ${FIRST_FRAME}s after launch), second trace starts ${LEAD}s earlier and lasts ${PROMPT_LEN}s"
 say "reduce motion: $(defaults read com.apple.universalaccess reduceMotion 2> /dev/null || echo unknown), power: $(pmset -g ps | head -1), low power mode: $(pmset -g | awk '/lowpowermode/ {print $2}')"
 say "display: $(system_profiler SPDisplaysDataType 2> /dev/null | awk '/Resolution/ {print; exit}' | sed 's/^ *//')"
@@ -236,10 +236,10 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   for _ in $(seq 1 20); do kill -0 "$pid" 2> /dev/null || break; sleep 0.5; done
   cleanup
 
-  IDX=$idx COND=$cond PID=$pid T0=$t0 IDLE_AT=$idle_at PROMPT_AT_EPOCH=$prompt_at LATE=$late python3 -I -c '
+  IDX=$idx COND=$cond MODEL_FILTER=$MODEL PID=$pid T0=$t0 IDLE_AT=$idle_at PROMPT_AT_EPOCH=$prompt_at LATE=$late python3 -I -c '
 import json, os
 e = os.environ
-print(json.dumps({"run": int(e["IDX"]), "cond": e["COND"], "pid": int(e["PID"]), "launch_epoch": float(e["T0"]),
+print(json.dumps({"run": int(e["IDX"]), "cond": e["COND"], "model_filter": e["MODEL_FILTER"], "pid": int(e["PID"]), "launch_epoch": float(e["T0"]),
                   "idle_trace_epoch": float(e["IDLE_AT"]), "prompt_trace_epoch": float(e["PROMPT_AT_EPOCH"]), "prompt_trace_late_s": float(e["LATE"])}))' > "$dir/meta.json"
   export_run "$dir"
 }
@@ -257,7 +257,7 @@ export_run() { # <run dir>
 
 # --- the plan ----------------------------------------------------------------------------------
 PLAN=()
-if [ "$SMOKE" = 1 ]; then
+if [ "$SMOKE" = 1 ] || [ "$WATCH" = 1 ]; then
   PLAN=(patched)
 elif [ "$ORDER" = blocks ]; then
   for _ in $(seq 1 "$RUNS"); do PLAN+=(patched); done
