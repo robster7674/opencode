@@ -11,7 +11,7 @@
 # runs, the trace tables are exported and `analyze.py` writes `summary.md` into the output folder.
 #
 # `--smoke` is one short patched run (about two minutes) to check the whole chain first.
-# `--watch` launches the app once with the scripted prompt after 12 s, records no trace, takes
+# `--watch` launches the app once with the scripted prompt after 15 s, records no trace, takes
 # screenshots at +20 s and +40 s, prints the app's own log and leaves the files in the output folder:
 # use it to see what the script does when a run measures nothing.
 #
@@ -24,6 +24,8 @@
 #   OC_SERVER        server URL, with OC_PASSWORD (default: read from the local service's service.json)
 #   OC_PROJECT       the directory the session opens in (default: ~/oc-gpu-scratch, made if missing)
 #   OC_PROMPT        the prompt text (default: a fixed 40-line, no-tools answer)
+#   OC_MODEL         text to filter the model picker by; the script picks the first match before the prompt
+#                    (a fresh profile uses the server's default model, which may be unreachable)
 #   SETTLE           seconds from launch to the idle trace (default 30)
 #   IDLE_LEN         idle trace seconds (default 30)
 #   PROMPT_AT        seconds from the first frame to typing the prompt (default 90)
@@ -62,12 +64,13 @@ FIRST_FRAME=${FIRST_FRAME:-5}
 LEAD=${LEAD:-10}
 PROMPT_LEN=${PROMPT_LEN:-45}
 if [ "$WATCH" = 1 ]; then
-  RUNS=1; PROMPT_AT=12
+  RUNS=1; PROMPT_AT=15
 fi
 if [ "$SMOKE" = 1 ]; then
   RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=45; PROMPT_LEN=25
 fi
 PROJECT=${OC_PROJECT:-$HOME/oc-gpu-scratch}
+MODEL=${OC_MODEL:-}
 PROMPT=${OC_PROMPT:-Without using any tools, write exactly 40 numbered lines. Each line is one short sentence about a different colour.}
 [ -n "$OUT" ] || OUT=$HOME/oc-gpu-trace-$(date +%Y%m%d-%H%M%S)
 
@@ -151,13 +154,20 @@ run_one() { # <index> <condition>
   CUR_ROOT=$root
   mkdir -p "$root/home" "$root/tmp" "$root/xdg/config/opencode" "$root/xdg/state" "$root/xdg/data" "$root/xdg/cache"
   script=$dir/window-script.json
-  PROMPT="$PROMPT" PROMPT_AT="$PROMPT_AT" python3 -I -c '
+  PROMPT="$PROMPT" PROMPT_AT="$PROMPT_AT" MODEL="$MODEL" python3 -I -c '
 import json, os
-at, text = float(os.environ["PROMPT_AT"]), os.environ["PROMPT"]
+at, text, model = float(os.environ["PROMPT_AT"]), os.environ["PROMPT"], os.environ["MODEL"]
 every = 0.01
 enter = at + 0.4 + len(text) * every + 0.6
-events = [
-    {"t": 0.5, "type": "mark", "name": "ready"},
+events = [{"t": 0.5, "type": "mark", "name": "ready"}]
+if model:
+    events += [
+        {"t": at - 8, "type": "tap", "key": "model"},
+        {"t": at - 7.2, "type": "type", "text": model, "every": 0.05},
+        {"t": at - 5.0, "type": "key", "name": "Enter"},
+        {"t": at - 4.0, "type": "mark", "name": "model-picked"},
+    ]
+events += [
     {"t": at, "type": "tap", "key": "prompt"},
     {"t": at + 0.4, "type": "type", "text": text, "every": every},
     {"t": enter, "type": "key", "name": "Enter"},
