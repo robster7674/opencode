@@ -31,7 +31,7 @@
 #   LEAD             seconds the second trace is started before the prompt; xctrace takes about 4 s to begin recording (default 10)
 #   PROMPT_LEN       second trace seconds (default 45)
 #   KEEP_TRACES=1    keep the .trace bundles (about 150 MB each) after exporting
-#   OC_ALLOW_BATTERY=1  run on battery power (refused by default, except with --smoke)
+#   OC_ALLOW_BATTERY=1  run on battery power (refused by default, except with --smoke or --watch)
 set -euo pipefail
 
 RUNS=3
@@ -112,7 +112,7 @@ say "timing: settle ${SETTLE}s, idle ${IDLE_LEN}s, prompt at ${PROMPT_AT}s after
 say "reduce motion: $(defaults read com.apple.universalaccess reduceMotion 2> /dev/null || echo unknown), power: $(pmset -g ps | head -1), low power mode: $(pmset -g | awk '/lowpowermode/ {print $2}')"
 say "display: $(system_profiler SPDisplaysDataType 2> /dev/null | awk '/Resolution/ {print; exit}' | sed 's/^ *//')"
 if ! pmset -g ps | grep -q 'AC Power'; then
-  [ "$SMOKE" = 1 ] || [ "${OC_ALLOW_BATTERY:-0}" = 1 ] || die "on battery power: GPU clocks differ, plug in the charger (or set OC_ALLOW_BATTERY=1)"
+  [ "$SMOKE" = 1 ] || [ "$WATCH" = 1 ] || [ "${OC_ALLOW_BATTERY:-0}" = 1 ] || die "on battery power: GPU clocks differ, plug in the charger (or set OC_ALLOW_BATTERY=1)"
   say "WARNING: on battery: GPU clocks differ, plug in the charger"
 fi
 caffeinate -dis -w $$ &
