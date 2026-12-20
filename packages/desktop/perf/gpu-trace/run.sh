@@ -25,9 +25,10 @@
 #   IDLE_LEN         idle trace seconds (default 30)
 #   PROMPT_AT        seconds from the first frame to typing the prompt (default 90)
 #   FIRST_FRAME      assumed seconds from launch to the first frame (default 5)
-#   LEAD             seconds the second trace starts before the prompt (default 6)
+#   LEAD             seconds the second trace is started before the prompt; xctrace takes about 4 s to begin recording (default 10)
 #   PROMPT_LEN       second trace seconds (default 45)
 #   KEEP_TRACES=1    keep the .trace bundles (about 150 MB each) after exporting
+#   OC_ALLOW_BATTERY=1  run on battery power (refused by default, except with --smoke)
 set -euo pipefail
 
 RUNS=3
@@ -53,7 +54,7 @@ SETTLE=${SETTLE:-30}
 IDLE_LEN=${IDLE_LEN:-30}
 PROMPT_AT=${PROMPT_AT:-90}
 FIRST_FRAME=${FIRST_FRAME:-5}
-LEAD=${LEAD:-6}
+LEAD=${LEAD:-10}
 PROMPT_LEN=${PROMPT_LEN:-45}
 if [ "$SMOKE" = 1 ]; then
   RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=45; PROMPT_LEN=25
@@ -102,7 +103,10 @@ say "order: $ORDER, runs per condition: $RUNS, smoke: $SMOKE"
 say "timing: settle ${SETTLE}s, idle ${IDLE_LEN}s, prompt at ${PROMPT_AT}s after first frame (assumed ${FIRST_FRAME}s after launch), second trace starts ${LEAD}s earlier and lasts ${PROMPT_LEN}s"
 say "reduce motion: $(defaults read com.apple.universalaccess reduceMotion 2> /dev/null || echo unknown), power: $(pmset -g ps | head -1), low power mode: $(pmset -g | awk '/lowpowermode/ {print $2}')"
 say "display: $(system_profiler SPDisplaysDataType 2> /dev/null | awk '/Resolution/ {print; exit}' | sed 's/^ *//')"
-pmset -g ps | grep -q 'AC Power' || say "WARNING: on battery: GPU clocks differ, plug in the charger"
+if ! pmset -g ps | grep -q 'AC Power'; then
+  [ "$SMOKE" = 1 ] || [ "${OC_ALLOW_BATTERY:-0}" = 1 ] || die "on battery power: GPU clocks differ, plug in the charger (or set OC_ALLOW_BATTERY=1)"
+  say "WARNING: on battery: GPU clocks differ, plug in the charger"
+fi
 caffeinate -dis -w $$ &
 
 # --- cleanup -----------------------------------------------------------------------------------
