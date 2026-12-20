@@ -11,6 +11,9 @@
 # runs, the trace tables are exported and `analyze.py` writes `summary.md` into the output folder.
 #
 # `--smoke` is one short patched run (about two minutes) to check the whole chain first.
+# `--watch` launches the app once with the scripted prompt after 12 s, records no trace, takes
+# screenshots at +20 s and +40 s, prints the app's own log and leaves the files in the output folder:
+# use it to see what the script does when a run measures nothing.
 #
 # Before you start: quit other apps that draw (browsers, the installed OpenCode), plug in the
 # charger, leave the machine alone while it runs, keep macOS Reduce motion as you want it for every
@@ -34,6 +37,7 @@ set -euo pipefail
 RUNS=3
 ORDER=blocks
 SMOKE=0
+WATCH=0
 OUT=
 APP=${OC_APP:-$HOME/Applications/OpenCode GPU Test.app}
 while [ $# -gt 0 ]; do
@@ -43,6 +47,7 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --app) APP=$2; shift 2 ;;
     --smoke) SMOKE=1; shift ;;
+    --watch) WATCH=1; shift ;;
     -h|--help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -56,6 +61,9 @@ PROMPT_AT=${PROMPT_AT:-90}
 FIRST_FRAME=${FIRST_FRAME:-5}
 LEAD=${LEAD:-10}
 PROMPT_LEN=${PROMPT_LEN:-45}
+if [ "$WATCH" = 1 ]; then
+  RUNS=1; PROMPT_AT=12
+fi
 if [ "$SMOKE" = 1 ]; then
   RUNS=1; SETTLE=15; IDLE_LEN=10; PROMPT_AT=45; PROMPT_LEN=25
 fi
@@ -184,6 +192,15 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   done
   [ -n "$pid" ] || { echo "the app did not start" | tee "$dir/FAILED" >&2; cleanup; return 1; }
   CUR_PID=$pid
+  if [ "$WATCH" = 1 ]; then
+    say "run $idx ($cond): watching. The prompt is typed about $((PROMPT_AT + 3))s after launch; look at the window"
+    sleep 20; screencapture -x "$dir/shot-20s.png" 2> /dev/null || true
+    sleep 20; screencapture -x "$dir/shot-40s.png" 2> /dev/null || true
+    sleep 25
+    echo "--- app.log"; cat "$dir/app.log"; echo "--- app.err (tail)"; tail -30 "$dir/app.err"
+    cleanup
+    return 0
+  fi
   say "run $idx ($cond): pid $pid"
 
   sleep_until "$(python3 -I -c "print($t0 + $SETTLE)")"
@@ -245,6 +262,10 @@ for cond in "${PLAN[@]}"; do
   run_one "$i" "$cond" || say "run $i ($cond) failed, continuing"
 done
 
+if [ "$WATCH" = 1 ]; then
+  say "watch run done: files are in $OUT/r01-patched"
+  exit 0
+fi
 say "analysing"
 python3 -I "$HERE/analyze.py" "$OUT" > "$OUT/summary.txt" || say "analysis failed: see the exports in $OUT"
 (cd "$OUT" && zip -q -r results.zip summary.md summary.json run.log r*/meta.json r*/timeline-*.csv r*/fp-*.txt r*/window-script.json 2> /dev/null || true)
