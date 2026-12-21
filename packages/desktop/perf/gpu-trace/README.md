@@ -6,7 +6,7 @@ Repeatable Metal System Trace runs of the desktop app on Apple Silicon, `patched
 cd packages/desktop
 apps/desktop/scripts/dev.sh --release                # or OPENCODE_RUNE_APP_NAME="OpenCode GPU Test" ... for a separate app
 perf/gpu-trace/run.sh --smoke                        # one short run, about two minutes: checks the whole chain
-perf/gpu-trace/run.sh                                # 3 patched runs, then 3 control runs (--order interleaved alternates them)
+perf/gpu-trace/run.sh                                # 3 patched runs, then 3 control runs; --order balanced runs P C C P P C instead
 ```
 
 Each run, in order: `open -n` the app with `--server <your local service> --directory ~/oc-gpu-scratch --window-script <generated>` (a fresh profile runs first-launch onboarding, which opens the draft in a throwaway `Default Project` under the scratch root instead; the session lands there, so it will not show under `oc-gpu-scratch`) and its folders under a scratch root (`RUNE_DIRS_ROOT`, as `pgo-train-macos.sh` does); wait `SETTLE` s; `xctrace record` the idle trace; start the second trace `LEAD` s before the script types the prompt (xctrace needs about 4 s to begin recording) and presses Enter; `footprint` samples at idle, mid-stream and after; quit the app; `xctrace export` `metal-gpu-intervals` and `metal-application-command-buffer-submissions`; delete the `.trace` bundle (`KEEP_TRACES=1` keeps it). `analyze.py` then writes `summary.md`, `summary.json` and a per-second `timeline-*.csv` per trace, and `results.zip` bundles those (small).
