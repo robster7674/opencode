@@ -23,14 +23,25 @@ This fork tracks `anomalyco/opencode` `dev`. Changes are kept small and opt-in s
   the prompt. Revoking a single device is tracked in #3.
 
 - **Large-window partial redraws on Apple Silicon** (#8, #10): the desktop app calls Rune's `App::retain_large_damage(true)`,
-  so windows whose retained frame texture is over 8 MiB (any Retina window over ~2.1 MP) can redraw partially instead of
-  drawing every frame whole. While drawing it costs the retained texture, 21-41 MiB on a full Retina window (Rune's
-  estimate); Rune releases it at rest. Set `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1` to get Rune's default back.
+  so windows whose retained frame texture is over 8 MiB (any Retina window over ~2.1 MP; the default 1280x800 pt window
+  at 2x is 15.6 MiB) can redraw partially instead of drawing every frame whole. Set `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1`
+  to get Rune's default back.
 
-  Measured on an M1 Pro, maximized window, Metal System Trace, patch off against on: 0 of 1,545 frames cost under 3 ms
-  without it, 33% of 787 frames cost under 1 ms with it, and total GPU time fell by about 78% (10.1 s to 2.2 s in 30 s).
-  Frames at matching frame rates cost about half as much (7.2 to 3.7 ms at 30 fps), so many frames are still drawn whole;
-  the cause is not yet known. The two runs did not do identical work.
+  Measured with `perf/gpu-trace` on an M1 Pro (Metal System Trace, default window, DeepSeek V4.1 Flash streaming 40
+  lines, charger in, 3 runs each, patched then control; mean over runs, app process only):
 
+  | | patched | control |
+  |---|---|---|
+  | idle window, GPU ms per frame | 0.26 | 4.4 |
+  | streaming trace, GPU ms per frame (median) | 0.33 | 5.7 |
+  | streaming trace, frames at 3 ms or more | 12% (7-21%) | 97% |
+  | streaming trace, fragment GPU ms per second | 17 | 108 |
+
+  Memory: the retained texture shows up as about +14-16 MiB of IOAccelerator memory once the window draws, and it was
+  still held about 30 s after the stream ended (footprint 103-112 MB patched against 93-102 MB control, during and
+  after streaming). Rune's docs say it is released at rest; that was not seen within 30 s.
+
+  Not explained: 7-21% of patched frames still cost 3 ms or more, clustered when the message is sent and late in the
+  stream.
 - **GPU trace harness** (#11): `packages/desktop/perf/gpu-trace/` runs repeatable Metal System Trace experiments
   (patched against `OPENCODE_NO_RETAIN_LARGE_DAMAGE=1`) on a Mac and summarises them. Tooling only; no app behaviour.
