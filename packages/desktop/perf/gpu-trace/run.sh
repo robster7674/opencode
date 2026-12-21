@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Repeatable Metal System Trace experiment for the desktop app's GPU cost (macOS, Apple Silicon).
 #
-#   perf/gpu-trace/run.sh [--runs 3] [--order blocks|interleaved] [--out DIR] [--app "<App>.app"] [--smoke]
+#   perf/gpu-trace/run.sh [--runs 3] [--order blocks|interleaved|balanced] [--out DIR] [--app "<App>.app"] [--smoke]
 #
 # Per run: launch the app in a sealed scratch profile against your local OpenCode server, record an
 # idle trace, then record a second trace while a scripted prompt streams (`--window-script` types it
 # into the composer and presses Enter). Runs are `patched` (the app as built) and `control`
 # (`OPENCODE_NO_RETAIN_LARGE_DAMAGE=1`). `--order blocks` (default) does all patched runs, then all
-# control runs; `interleaved` alternates them, which cancels thermal and server drift. After the
+# control runs; `interleaved` alternates them (patched first each time); `balanced` runs patched,
+# control, control, patched, patched, control, ...: the only order that does not put one condition
+# first or last throughout, so slow drift (heat, server load) does not line up with a condition. After the
 # runs, the trace tables are exported and `analyze.py` writes `summary.md` into the output folder.
 #
 # `--smoke` is one short patched run (about two minutes) to check the whole chain first.
@@ -54,7 +56,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-case "$ORDER" in blocks|interleaved) ;; *) echo "--order is blocks or interleaved" >&2; exit 2 ;; esac
+case "$ORDER" in blocks|interleaved|balanced) ;; *) echo "--order is blocks, interleaved or balanced" >&2; exit 2 ;; esac
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 SETTLE=${SETTLE:-30}
@@ -93,7 +95,10 @@ PASSWORD=${OC_PASSWORD:-}
 if [ -z "$SERVER" ]; then
   FILE=${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json
   [ -f "$FILE" ] || die "no local service registration at $FILE: start the background service, or set OC_SERVER and OC_PASSWORD"
-  { read -r SERVER; read -r PASSWORD; } < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["url"]); print(d.get("password") or "")' "$FILE")
+  found=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["url"]); print(d.get("password") or "")' "$FILE") ||
+    die "cannot read a url from $FILE: set OC_SERVER and OC_PASSWORD"
+  SERVER=$(printf '%s\n' "$found" | sed -n 1p)
+  PASSWORD=$(printf '%s\n' "$found" | sed -n 2p)
 fi
 [ -n "$SERVER" ] || die "no server URL"
 printf 'user = "opencode:%s"\n' "$PASSWORD" | curl -fsS -m 5 -o /dev/null -K - "${SERVER%/}/api/info" || die "the server at $SERVER does not answer /api/info with that password"
@@ -123,7 +128,10 @@ caffeinate -dis -w $$ &
 # --- cleanup -----------------------------------------------------------------------------------
 CUR_PID=
 CUR_ROOT=
+CUR_TRACE=
 cleanup() {
+  if [ -n "$CUR_TRACE" ] && kill -0 "$CUR_TRACE" 2> /dev/null; then kill -INT "$CUR_TRACE" 2> /dev/null || true; fi
+  CUR_TRACE=
   if [ -n "$CUR_PID" ] && kill -0 "$CUR_PID" 2> /dev/null; then
     kill "$CUR_PID" 2> /dev/null || true
     sleep 1
@@ -150,7 +158,7 @@ run_one() { # <index> <condition>
   dir=$OUT/$(printf 'r%02d-%s' "$idx" "$cond")
   mkdir -p "$dir"
   if pgrep -x "$EXE_NAME" > /dev/null; then die "$EXE_NAME is still running before run $idx: quit it and start again"; fi
-  root=$(mktemp -d -t oc-gpu)
+  root=$(mktemp -d -t oc-gpu) || { echo "mktemp failed" | tee "$dir/FAILED" >&2; return 1; }
   CUR_ROOT=$root
   mkdir -p "$root/home" "$root/tmp" "$root/xdg/config/opencode" "$root/xdg/state" "$root/xdg/data" "$root/xdg/cache"
   script=$dir/window-script.json
@@ -174,6 +182,7 @@ events += [
     {"t": enter + 1.0, "type": "mark", "name": "sent"},
 ]
 print(json.dumps({"events": events}, indent=2))' > "$script"
+  [ -s "$script" ] || { echo "could not write the window script" | tee "$dir/FAILED" >&2; cleanup; return 1; }
 
   # Everything the app writes is under the scratch root, as the PGO trainer does (pgo-train-macos.sh).
   envs=(RUNE_DIRS_ROOT="$root" OPENCODE_RUNE_HOME="$root" HOME="$root/home" TMPDIR="$root/tmp"
@@ -189,7 +198,8 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   : > "$dir/app.log"; : > "$dir/app.err"
   t0=$(now)
   open -n -a "$APP" "${flags[@]}" --stdout "$dir/app.log" --stderr "$dir/app.err" \
-    --args --server "$SERVER" --directory "$PROJECT" --window-script "$script"
+    --args --server "$SERVER" --directory "$PROJECT" --window-script "$script" ||
+    { echo "open failed" | tee "$dir/FAILED" >&2; cleanup; return 1; }
   pid=
   pattern=$(printf '%s' "--window-script $script" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
   for _ in $(seq 1 60); do
@@ -227,9 +237,11 @@ print(json.dumps({"events": events}, indent=2))' > "$script"
   say "run $idx ($cond): prompt trace ${PROMPT_LEN}s (the prompt is typed about ${LEAD}s in)"
   trace "$dir/prompt.trace" "$PROMPT_LEN" &
   local tpid=$!
+  CUR_TRACE=$tpid
   sleep_until "$(python3 -I -c "print($prompt_at + $LEAD + 12)")"
   footprint_sample "$dir" streaming "$pid"
   wait "$tpid" || echo "prompt trace failed, see $dir/prompt.trace.log" >&2
+  CUR_TRACE=
   footprint_sample "$dir" after "$pid"
 
   kill "$pid" 2> /dev/null || true
@@ -241,7 +253,12 @@ import json, os
 e = os.environ
 print(json.dumps({"run": int(e["IDX"]), "cond": e["COND"], "model_filter": e["MODEL_FILTER"], "pid": int(e["PID"]), "launch_epoch": float(e["T0"]),
                   "idle_trace_epoch": float(e["IDLE_AT"]), "prompt_trace_epoch": float(e["PROMPT_AT_EPOCH"]), "prompt_trace_late_s": float(e["LATE"])}))' > "$dir/meta.json"
+  [ -s "$dir/meta.json" ] || { echo "could not write meta.json" | tee "$dir/FAILED" >&2; return 1; }
   export_run "$dir"
+}
+
+export_ok() { # <file>: a finished export has rows and its closing tag
+  [ -s "$1" ] && grep -q '<row>' "$1" && tail -c 300 "$1" | grep -q '</trace-query-result>'
 }
 
 export_run() { # <run dir>
@@ -251,7 +268,11 @@ export_run() { # <run dir>
     say "exporting $dir/$kind.trace"
     xcrun xctrace export --input "$dir/$kind.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]' --output "$dir/$kind-gpu.xml" > /dev/null 2>&1 || true
     xcrun xctrace export --input "$dir/$kind.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-application-command-buffer-submissions"]' --output "$dir/$kind-cb.xml" > /dev/null 2>&1 || true
-    if grep -q '<row>' "$dir/$kind-gpu.xml" 2> /dev/null && [ "${KEEP_TRACES:-0}" != 1 ]; then rm -rf "$dir/$kind.trace"; fi
+    if ! export_ok "$dir/$kind-gpu.xml" || ! export_ok "$dir/$kind-cb.xml"; then
+      say "WARNING: the $kind export in $dir looks incomplete: keeping $kind.trace so it can be exported again"
+    elif [ "${KEEP_TRACES:-0}" != 1 ]; then
+      rm -rf "$dir/$kind.trace"
+    fi
   done
 }
 
@@ -262,6 +283,10 @@ if [ "$SMOKE" = 1 ] || [ "$WATCH" = 1 ]; then
 elif [ "$ORDER" = blocks ]; then
   for _ in $(seq 1 "$RUNS"); do PLAN+=(patched); done
   for _ in $(seq 1 "$RUNS"); do PLAN+=(control); done
+elif [ "$ORDER" = balanced ]; then
+  for k in $(seq 0 $((2 * RUNS - 1))); do
+    case $((k % 4)) in 0|3) PLAN+=(patched) ;; *) PLAN+=(control) ;; esac
+  done
 else
   for _ in $(seq 1 "$RUNS"); do PLAN+=(patched control); done
 fi
