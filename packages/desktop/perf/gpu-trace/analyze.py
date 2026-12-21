@@ -48,8 +48,12 @@ def analyse_run(run):
         if not gpu.is_file():
             result["notes"].append(f"{kind}: no export")
             continue
-        frames, seconds = read_frames(gpu, meta["pid"])
-        trace = trace_stats(frames, seconds, run, kind, cb, meta["pid"], result["notes"])
+        try:
+            frames, seconds = read_frames(gpu, meta["pid"])
+            trace = trace_stats(frames, seconds, run, kind, cb, meta["pid"], result["notes"])
+        except ET.ParseError as error:
+            result["notes"].append(f"{kind}: export unreadable ({error}); export it again from the kept .trace")
+            continue
         if trace:
             result[kind] = trace
     result["footprint"] = footprints(run)
