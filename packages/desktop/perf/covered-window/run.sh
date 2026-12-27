@@ -28,7 +28,7 @@ mkdir -p "$OUT"
   date; sw_vers; sysctl -n machdep.cpu.brand_string; uname -m
   pmset -g batt | head -2
   echo "reduceMotion (universalaccess): $(defaults read com.apple.universalaccess reduceMotion 2>&1)"
-  echo "bundle: $BUNDLE"; pgrep -fl "$BUNDLE" || pgrep -il opencode || true
+  echo "bundle: $BUNDLE"; pgrep -il opencode || true   # names only: command lines can hold server URLs or passwords
   system_profiler SPDisplaysDataType | grep -E 'Resolution|Display Type|Main Display' || true
 } > "$OUT/env.txt" 2>&1
 
@@ -58,4 +58,11 @@ fi
 echo "recording for $SECONDS_TOTAL s into $OUT ..."
 wait
 echo "done: $OUT"
+echo
+echo "windows.csv summary (seconds by cover state; both windows fully covered means every row is >= 95):"
+awk -F, 'NR>1 && $2!=0 && $14>=0 { n++; if ($14>=95) c++ } END { printf "  window-rows: %d, fully covered by opaque windows: %d\n", n, c }' "$OUT/windows.csv" || true
+TGZ="$OUT.tgz"
+tar czf "$TGZ" -C "$(dirname "$OUT")" --exclude='trace.trace' "$(basename "$OUT")"
+echo "Share this file (no window titles, command lines or traces inside): $TGZ"
+[ "$TRACE" = 1 ] && echo "The Metal trace is NOT in the .tgz (about 150 MB); share $OUT/trace.trace separately if asked."
 echo "Look at windows.csv (covered_opaque_pct near 100 while gpu.txt shows OpenCode busy = covered but drawing)."
