@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   logger:
-    runs-on: macos-latest
+    # Intel runner: the arm64 pool was at capacity; Swift, bash 3.2 and powermetrics behave the same.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
