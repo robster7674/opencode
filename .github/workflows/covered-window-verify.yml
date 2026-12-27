@@ -38,7 +38,9 @@ jobs:
           test -s "$RUNNER_TEMP/cw/windows.csv"
 
   desktop-check:
-    runs-on: macos-latest
+    # Intel pool: the arm64 pool never gave this job a runner. The macOS code paths are the same
+    # (target_os = macos); only aarch64-only cfg code is not checked.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     defaults:
       run:
