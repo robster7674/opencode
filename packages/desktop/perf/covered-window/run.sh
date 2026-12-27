@@ -64,5 +64,5 @@ awk -F, 'NR>1 && $2!=0 && $14>=0 { n++; if ($14>=95) c++ } END { printf "  windo
 TGZ="$OUT.tgz"
 tar czf "$TGZ" -C "$(dirname "$OUT")" --exclude='trace.trace' "$(basename "$OUT")"
 echo "Share this file (no window titles, command lines or traces inside): $TGZ"
-[ "$TRACE" = 1 ] && echo "The Metal trace is NOT in the .tgz (about 150 MB); share $OUT/trace.trace separately if asked."
+if [ "$TRACE" = 1 ]; then echo "The Metal trace is NOT in the .tgz (about 150 MB); share $OUT/trace.trace separately if asked."; fi
 echo "Look at windows.csv (covered_opaque_pct near 100 while gpu.txt shows OpenCode busy = covered but drawing)."

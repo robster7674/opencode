@@ -1,0 +1,50 @@
+name: covered-window-verify
+
+# Fork-only check of perf/covered-window on a real Apple Silicon runner: compiles the Swift logger,
+# runs the whole run.sh pipeline against Finder for a few seconds with the stock macOS bash 3.2, and
+# cargo-checks the app with the frame-profile feature (the diagnostic build's feature set).
+on:
+  push:
+    branches: [covered-window-check]
+    paths:
+      - packages/desktop/perf/covered-window/**
+      - .github/workflows/covered-window-verify.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  logger:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Environment
+        run: sw_vers; uname -m; /bin/bash --version | head -1; swift --version
+      - name: Compile covered_log.swift
+        run: swiftc -warnings-as-errors -o /tmp/covered_log packages/desktop/perf/covered-window/covered_log.swift
+      - name: Logger header and clean exit
+        run: |
+          /tmp/covered_log --seconds 3 --bundle com.apple.finder | tee /tmp/cl.csv
+          head -1 /tmp/cl.csv | grep -q '^epoch,pid,app_hidden,app_active,window,onscreen'
+      - name: run.sh end to end under /bin/bash 3.2
+        working-directory: packages/desktop
+        run: |
+          /bin/bash perf/covered-window/run.sh --seconds 10 --bundle com.apple.finder --out "$RUNNER_TEMP/cw"
+          ls -l "$RUNNER_TEMP/cw" "$RUNNER_TEMP/cw.tgz"
+          head -5 "$RUNNER_TEMP/cw/env.txt"; head -5 "$RUNNER_TEMP/cw/windows.csv"; head -20 "$RUNNER_TEMP/cw/gpu.txt" || true
+          test -s "$RUNNER_TEMP/cw/windows.csv"
+
+  desktop-check:
+    runs-on: macos-14
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: packages/desktop
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+      - name: cargo check with frame-profile
+        run: cargo check --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
