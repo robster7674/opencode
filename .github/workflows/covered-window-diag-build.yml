@@ -3,9 +3,13 @@ name: covered-window-diag-build
 # Fork-only: builds the app with the frame-profile feature (RUNE_FRAME_LOG, see
 # packages/desktop/perf/covered-window/DIAGNOSTIC_BUILD.md) on a GitHub macOS runner, installs it as an
 # ad hoc signed "OpenCode Diag.app" without launching it, smoke-runs the binary with the frame log
-# on, and uploads the app (zip) and the log. Run it by hand: Actions > covered-window-diag-build.
+# on, and uploads the app (zip) and the log. Runs when this file changes on the branch (a manual dispatch needs the file on the default branch, so it can't be used here); edit the defaults below to change the runner or profile.
 # The shipped feature set is embed-plugins,knobs,office,perf-monitor (apps/desktop/scripts/build-app.sh).
 on:
+  push:
+    branches: [covered-window-check]
+    paths:
+      - .github/workflows/covered-window-diag-build.yml
   workflow_dispatch:
     inputs:
       runner: { description: "runs-on label (macos-15 = Apple Silicon, 7 GB RAM; macos-15-intel = 14 GB RAM)", required: false, default: "macos-15" }
@@ -16,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 150
     defaults:
       run:
@@ -28,17 +32,17 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
       - name: Build (shipped features plus frame-profile)
-        run: cargo build --profile "${{ inputs.profile }}" --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
+        run: cargo build --profile "${{ inputs.profile || 'release-quick' }}" --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
       - name: The binary
         run: |
-          BIN="target/${{ inputs.profile }}/opencode-desktop"
+          BIN="target/${{ inputs.profile || 'release-quick' }}/opencode-desktop"
           ls -l "$BIN"; file "$BIN"; "$BIN" --version || true
       - name: Install as OpenCode Diag.app (not launched)
         run: |
           export OPENCODE_RUNE_APP_NAME="OpenCode Diag" OPENCODE_RUNE_BUNDLE_ID=ai.opencode.desktop.diag
           cd apps/desktop
           ../../scripts/mac-app --name "$OPENCODE_RUNE_APP_NAME" --id "$OPENCODE_RUNE_BUNDLE_ID" --exe opencode-desktop \
-            --bin "../../target/${{ inputs.profile }}/opencode-desktop" --icon assets/icon-dev/icon.icns --only-relaunch --no-rune-ready
+            --bin "../../target/${{ inputs.profile || 'release-quick' }}/opencode-desktop" --icon assets/icon-dev/icon.icns --only-relaunch --no-rune-ready
           ls -la "$HOME/Applications/OpenCode Diag.app/Contents/MacOS"
           codesign -dv "$HOME/Applications/OpenCode Diag.app" 2>&1 | head -5
           ditto -c -k --keepParent "$HOME/Applications/OpenCode Diag.app" "$RUNNER_TEMP/OpenCode-Diag.zip"
@@ -56,7 +60,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: opencode-diag-${{ inputs.runner }}
+          name: opencode-diag-${{ inputs.runner || 'macos-15' }}
           path: |
             ${{ runner.temp }}/OpenCode-Diag.zip
             ${{ runner.temp }}/rune-frames.jsonl
