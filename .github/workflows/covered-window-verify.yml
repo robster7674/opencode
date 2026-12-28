@@ -37,6 +37,15 @@ jobs:
           head -5 "$RUNNER_TEMP/cw/env.txt"; head -5 "$RUNNER_TEMP/cw/windows.csv"; head -20 "$RUNNER_TEMP/cw/gpu.txt" || true
           test -s "$RUNNER_TEMP/cw/windows.csv"
 
+      - name: soak.sh end to end under /bin/bash 3.2 (nothing to capture on a runner)
+        working-directory: packages/desktop
+        run: |
+          /bin/bash perf/covered-window/soak.sh --seconds 20 --threshold 0 --need 1 --cooldown 1 --proc Finder --bundle com.apple.finder --out "$RUNNER_TEMP/soak"
+          cat "$RUNNER_TEMP/soak/events.log"
+          grep -q 'watching Finder' "$RUNNER_TEMP/soak/events.log"
+          grep -q 'powermetrics ended' "$RUNNER_TEMP/soak/events.log"
+          test -s "$RUNNER_TEMP/soak/windows.csv"
+
   desktop-check:
     # Intel pool: the arm64 pool never gave this job a runner. The macOS code paths are the same
     # (target_os = macos); only aarch64-only cfg code is not checked.

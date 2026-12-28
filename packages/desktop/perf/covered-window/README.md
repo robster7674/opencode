@@ -25,6 +25,21 @@ The bug is intermittent, so a quiet run is still useful: say so. Please also rep
 last wake, Reduce motion setting (System Settings → Accessibility → Display; `env.txt` records it), whether the Mac was on battery,
 and whether the cover was opaque.
 
+## Soak mode (catch the intermittent bad state)
+
+A five-minute run usually misses it (it is intermittent). Soak mode watches for hours and captures only when it happens:
+
+```sh
+perf/covered-window/run.sh --watch --hours 8      # same as soak.sh; sudo for powermetrics, caffeinate keeps the Mac awake
+```
+
+Cover every OpenCode window with an opaque window, leave the Mac alone. When the GUI process uses at least 30 GPU ms/s
+for three 2 s samples in a row while every window is at least 95% covered, it records a 15 s Metal System Trace
+(`capture-N.trace`), a `sample` of the process, and the power assertions, wake history and window rows (`capture-N-state.txt`),
+then waits 15 minutes (`--cooldown`) and stops capturing after four (`--max-captures`, traces are about 150 MB). `events.log`
+has every decision plus a heartbeat every 10 minutes. At the end it writes `~/covered-soak-<time>.tgz` without traces; share the
+`capture-N.trace` folder separately if asked. Tune with `--threshold`, `--need`, `--proc`.
+
 ## What it can and cannot tell you
 
 - `windows.csv` comes from the window server (`CGWindowListCopyWindowInfo`): onscreen flag, front-to-back

@@ -5,18 +5,21 @@
 #   env.txt         macOS version, chip, power, Reduce motion setting
 #   trace.trace     optional 15 s Metal System Trace (--trace), attached to the app
 #
-#   perf/covered-window/run.sh [--seconds 300] [--bundle ai.opencode.desktop] [--trace] [--out DIR]
+#   perf/covered-window/run.sh [--seconds 300] [--bundle ai.opencode.desktop] [--proc OpenCode] [--trace] [--out DIR]
+#   perf/covered-window/run.sh --watch [--hours 8] ...    soak: see soak.sh (captures only when busy while covered)
 #
 # Before: open two OpenCode windows, then put an opaque window (a browser) over both at the same
 # size and position, and do not touch the machine. Run on battery or charger, but say which.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SECONDS_TOTAL=300; BUNDLE=ai.opencode.desktop; TRACE=0; OUT=""
+SECONDS_TOTAL=300; BUNDLE=ai.opencode.desktop; TRACE=0; OUT=""; PROC=OpenCode
 while [ $# -gt 0 ]; do
   case "$1" in
     --seconds) SECONDS_TOTAL=$2; shift 2 ;;
     --bundle) BUNDLE=$2; shift 2 ;;
     --trace) TRACE=1; shift ;;
+    --proc) PROC=$2; shift 2 ;;
+    --watch) shift; exec "$HERE/soak.sh" "$@" ;;   # hours-long soak: captures only when the app is busy while covered
     --out) OUT=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -46,12 +49,12 @@ sudo powermetrics -i 1000 -n "$SECONDS_TOTAL" --samplers tasks,gpu_power --show-
 PIDS+=($!)
 
 if [ "$TRACE" = 1 ]; then
-  GUI=$(pgrep -x opencode-desktop | head -1 || true)
+  GUI=$(pgrep -x "$PROC" | head -1 || true)
   if [ -n "$GUI" ]; then
     sleep 5
     xcrun xctrace record --template 'Metal System Trace' --attach "$GUI" --time-limit 15s --output "$OUT/trace.trace" || true
   else
-    echo "no opencode-desktop process found for --trace" >&2
+    echo "no process named $PROC found for --trace (pass --proc <name>)" >&2
   fi
 fi
 
