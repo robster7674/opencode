@@ -1,0 +1,52 @@
+# Fork-only (robster7674/opencode, branch covered-window-check): the macOS checks of
+# packages/desktop/perf/covered-window on an Apple Silicon runner, as a second CI platform when GitHub's
+# macOS pool has no capacity. Cost: m4pro.medium is 200 credits a minute (circleci.com/pricing/price-list),
+# so the Free plan's 30,000 credits a month are 150 minutes in all; the logger job takes a few minutes, the
+# diagnostic build far more. Nothing runs unless the project is connected and a branch is pushed.
+version: 2.1
+
+parameters:
+  xcode: { type: string, default: "16.4.0" }   # an image the m4pro class offers; change if CircleCI rejects it
+
+jobs:
+  logger:
+    macos: { xcode: << pipeline.parameters.xcode >> }
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run: sw_vers; uname -m; /bin/bash --version | head -1; swift --version
+      - run: swiftc -warnings-as-errors -o /tmp/covered_log packages/desktop/perf/covered-window/covered_log.swift
+      - run:
+          name: run.sh and soak.sh end to end under /bin/bash 3.2 (against Finder)
+          working_directory: packages/desktop
+          command: |
+            /bin/bash perf/covered-window/run.sh --seconds 10 --bundle com.apple.finder --out /tmp/cw
+            test -s /tmp/cw/windows.csv
+            /bin/bash perf/covered-window/soak.sh --seconds 20 --threshold 0 --need 1 --cooldown 1 --proc Finder --bundle com.apple.finder --out /tmp/soak
+            grep -q 'powermetrics ended' /tmp/soak/events.log
+
+  diag-build:
+    macos: { xcode: << pipeline.parameters.xcode >> }
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run: brew install rustup && rustup-init -y --default-toolchain none
+      - run:
+          name: Build with the shipped features plus frame-profile
+          working_directory: packages/desktop
+          no_output_timeout: 60m
+          command: |
+            . "$HOME/.cargo/env"
+            rustup toolchain install
+            cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
+            ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
+      - store_artifacts: { path: packages/desktop/target/release-quick/opencode-desktop, destination: opencode-desktop-frame-profile }
+
+workflows:
+  covered-window:
+    jobs:
+      - logger:
+          filters: { branches: { only: [covered-window-check] } }
+      - diag-build:
+          filters: { branches: { only: [covered-window-check] } }
+          requires: [logger]
