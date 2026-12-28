@@ -28,6 +28,11 @@ workflows:
     name: frame-profile diagnostic build (start by hand)
     instance_type: mac_mini_m2
     max_build_duration: 120
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/packages/desktop/target
     scripts:
       - name: Rust toolchain
         script: |
@@ -42,6 +47,8 @@ workflows:
           ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
       - name: Install as OpenCode Diag.app (ad hoc signed, not launched) and zip it
         script: |
+          set -e
+          . "$HOME/.cargo/env"   # scripts/mac-app finds Rune's script through cargo metadata
           cd packages/desktop/apps/desktop
           ../../scripts/mac-app --name "OpenCode Diag" --id ai.opencode.desktop.diag --exe opencode-desktop \
             --bin ../../target/release-quick/opencode-desktop --icon assets/icon-dev/icon.icns --only-relaunch --no-rune-ready
