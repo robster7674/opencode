@@ -40,5 +40,27 @@ workflows:
           rustup toolchain install
           cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
           ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
+      - name: Install as OpenCode Diag.app (ad hoc signed, not launched) and zip it
+        script: |
+          cd packages/desktop/apps/desktop
+          ../../scripts/mac-app --name "OpenCode Diag" --id ai.opencode.desktop.diag --exe opencode-desktop \
+            --bin ../../target/release-quick/opencode-desktop --icon assets/icon-dev/icon.icns --only-relaunch --no-rune-ready
+          mkdir -p "$CM_BUILD_DIR/out"
+          codesign -dv "$HOME/Applications/OpenCode Diag.app" 2>&1 | head -5
+          lipo -archs "$HOME/Applications/OpenCode Diag.app/Contents/MacOS/opencode-desktop"
+          ditto -c -k --keepParent "$HOME/Applications/OpenCode Diag.app" "$CM_BUILD_DIR/out/OpenCode-Diag-arm64.zip"
+          ls -l "$CM_BUILD_DIR/out"
+      - name: Smoke run with RUNE_FRAME_LOG (may not get a display or server)
+        ignore_failure: true
+        script: |
+          RUNE_FRAME_LOG="$CM_BUILD_DIR/out/rune-frames.jsonl" "$HOME/Applications/OpenCode Diag.app/Contents/MacOS/opencode-desktop" > "$CM_BUILD_DIR/out/smoke.log" 2>&1 &
+          PID=$!
+          sleep 40
+          kill "$PID" 2>/dev/null || true
+          tail -15 "$CM_BUILD_DIR/out/smoke.log"
+          wc -l "$CM_BUILD_DIR/out/rune-frames.jsonl"
+          head -c 800 "$CM_BUILD_DIR/out/rune-frames.jsonl"
     artifacts:
-      - packages/desktop/target/release-quick/opencode-desktop
+      - out/OpenCode-Diag-arm64.zip
+      - out/rune-frames.jsonl
+      - out/smoke.log
