@@ -1,0 +1,28 @@
+name: runner-probe
+
+# Fork-only: which macOS runner labels does this personal account get a runner for? Each job prints the machine
+# and exits; a label with no provider app installed simply stays queued (cancel the run).
+on:
+  push:
+    branches: [covered-window-check]
+    paths:
+      - .github/workflows/runner-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-26
+          - macos-15
+          - blacksmith-6vcpu-macos-26
+          - avrea-macos-26-8-vcpu
+          - avrea-macos-latest-8-vcpu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - run: sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu hw.memsize
