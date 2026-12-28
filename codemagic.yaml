@@ -1,0 +1,44 @@
+# Fork-only (robster7674/opencode, branch covered-window-check): the macOS checks of
+# packages/desktop/perf/covered-window on a Codemagic Mac mini M2 (Apple Silicon). A personal account gets 250
+# free macOS M2 minutes a month (docs.codemagic.io/billing/pricing), so the long build is started by hand only.
+workflows:
+  covered-window-logger:
+    name: covered-window logger and soak smoke test
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    triggering:
+      events: [push]
+      branch_patterns:
+        - { pattern: covered-window-check, include: true, source: true }
+      cancel_previous_builds: true
+    scripts:
+      - name: Environment
+        script: sw_vers; uname -m; /bin/bash --version | head -1; swift --version
+      - name: Compile covered_log.swift
+        script: swiftc -warnings-as-errors -o /tmp/covered_log packages/desktop/perf/covered-window/covered_log.swift
+      - name: run.sh and soak.sh end to end under /bin/bash 3.2 (against Finder)
+        script: |
+          cd packages/desktop
+          /bin/bash perf/covered-window/run.sh --seconds 10 --bundle com.apple.finder --out /tmp/cw
+          test -s /tmp/cw/windows.csv
+          /bin/bash perf/covered-window/soak.sh --seconds 20 --threshold 0 --need 1 --cooldown 1 --proc Finder --bundle com.apple.finder --out /tmp/soak
+          grep -q 'powermetrics ended' /tmp/soak/events.log
+
+  diag-build:
+    name: frame-profile diagnostic build (start by hand)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    scripts:
+      - name: Rust toolchain
+        script: |
+          brew install rustup
+          rustup-init -y --default-toolchain none
+      - name: Build with the shipped features plus frame-profile
+        script: |
+          . "$HOME/.cargo/env"
+          cd packages/desktop
+          rustup toolchain install
+          cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
+          ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
+    artifacts:
+      - packages/desktop/target/release-quick/opencode-desktop
