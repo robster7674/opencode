@@ -25,6 +25,20 @@ The bug is intermittent, so a quiet run is still useful: say so. Please also rep
 last wake, Reduce motion setting (System Settings → Accessibility → Display; `env.txt` records it), whether the Mac was on battery,
 and whether the cover was opaque.
 
+## Automatic mode: no window arranging (recommended)
+
+`auto.sh` finds the app's pids and windows, puts an opaque full-screen cover window (`cover.swift`, no Accessibility permission
+needed) over them, checks that every onscreen app window reads at least 95% covered, and only then starts the soak. If it
+cannot cover them it prints the front windows (`front.swift`) and stops instead of wasting hours.
+
+```sh
+perf/covered-window/auto.sh --hours 2 [--bundle ai.opencode.desktop] [--proc OpenCode] [--allow-sleep] [--no-cover]
+```
+
+The cover hides the screen: Cmd-Tab to Terminal to read the log (Terminal then sits above the cover, which stays above the app).
+Do not click an OpenCode window. The display is kept awake (`caffeinate`) unless `--allow-sleep`; `--no-cover` leaves covering to you.
+The Codemagic job in `codemagic.yaml` runs this against a TextEdit window on a macOS runner.
+
 ## Soak mode (catch the intermittent bad state)
 
 A five-minute run usually misses it (it is intermittent). Soak mode watches for hours and captures only when it happens:
@@ -43,7 +57,7 @@ has every decision plus a heartbeat every 10 minutes. At the end it writes `~/co
 ## What it can and cannot tell you
 
 - `windows.csv` comes from the window server (`CGWindowListCopyWindowInfo`): onscreen flag, front-to-back
-  order and the share of each window covered by opaque (alpha >= 0.99) and by any visible windows above it.
+  order (taken from the onscreen-only window list; the full list's order is not the stacking order) and the share of each window covered by opaque (alpha >= 0.99) and by any visible windows above it.
   It does **not** contain `NSWindow.occlusionState` or `isVisible`: those can only be read inside the app's own process,
   and a signed, hardened release build normally refuses a debugger.
 - To see what Rune itself decided, use a diagnostic build with `RUNE_FRAME_LOG` (see `DIAGNOSTIC_BUILD.md`, for people who can build the app).
