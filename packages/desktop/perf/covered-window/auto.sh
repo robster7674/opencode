@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
 done
 
 PIDS=()
-CV="/tmp/covered-cover.$"
+CV="/tmp/covered-cover.$$"
 cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; rm -f $CV.bin $CV.log; }
 trap cleanup EXIT INT TERM
 
