@@ -72,9 +72,10 @@ CAFF_PID=$!
 covered_now() {
   now=$(date +%s)
   tail -n 60 "$OUT/windows.csv" 2>/dev/null | awk -F, -v now="$now" '
-    $1 ~ /^[0-9.]+$/ && $1 >= now - 4 && $2 != 0 && $6 == "true" { n++; if ($14 + 0 < 95) bad++ }
-    END { if (n > 0 && bad == 0) print "yes"; else print "no" }'
+    $1 ~ /^[0-9.]+$/ && $1 >= now - 4 && $2 != 0 && $6 == "true" { n++; if ($14 + 0 < 95) { bad++; why = why " window " $5 " " $14 "%" } }
+    END { if (n > 0 && bad == 0) print "yes"; else if (n == 0) print "no (no onscreen window)"; else print "no (uncovered:" why ")" }'
 }
+covered_yes() { [ "$(covered_now | cut -c1-3)" = yes ]; }
 
 capture() {
   CAPS=$((CAPS + 1))
@@ -99,7 +100,8 @@ capture() {
 }
 
 ev "watching $PROC for GPU >= $THRESH ms/s x$NEED while covered; $SECS s; output $OUT"
-GPU=0; SEEN=0; BUSY=0; LASTCAP=0; LASTBEAT=$(date +%s); MAXGPU=0
+GPU=0; SEEN=0; BUSY=0; LASTCAP=0; LASTBEAT=$(date +%s); MAXGPU=0; ROWS=0
+PFX=${PROC:0:15}   # the kernel keeps 15-16 characters of a process name; accept a truncated name too
 sudo powermetrics -i 2000 -n "$SAMPLES" --samplers tasks,gpu_power --show-process-gpu --show-process-coalition 2>/dev/null |
 while IFS= read -r line; do
   case "$line" in
@@ -111,7 +113,7 @@ while IFS= read -r line; do
         if [ "$BUSY" -ge "$NEED" ]; then
           now=$(date +%s)
           if [ $((now - LASTCAP)) -ge "$COOL" ]; then
-            if [ "$(covered_now)" = yes ]; then
+            if covered_yes; then
               if [ "$CAPS" -lt "$MAXCAP" ]; then capture; else ev "busy and covered (capture limit $MAXCAP reached), gpu=$GPU"; LASTCAP=$now; fi
             else
               ev "busy but not (fully) covered, gpu=$GPU: not captured"; LASTCAP=$now
@@ -120,12 +122,13 @@ while IFS= read -r line; do
         fi
         now=$(date +%s)
         if [ $((now - LASTBEAT)) -ge 600 ]; then
-          ev "heartbeat: last gpu=$GPU ms/s, max so far=$MAXGPU, busy samples in a row=$BUSY, covered=$(covered_now), captures=$CAPS"
+          ev "heartbeat: last gpu=$GPU ms/s, max so far=$MAXGPU, busy samples in a row=$BUSY, powermetrics rows for $PROC so far=$ROWS, covered=$(covered_now), captures=$CAPS"
           LASTBEAT=$now
         fi
       fi
       SEEN=1; GPU=0 ;;
-    "  $PROC "*)
+    "  $PROC "*|"  $PFX "*)
+      ROWS=$((ROWS + 1))
       GPU=$(echo "$line" | awk '{ print $NF }') ;;
   esac
 done
