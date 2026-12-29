@@ -24,8 +24,8 @@ struct Win {
 
 func num(_ d: [String: Any], _ k: String) -> Double { (d[k] as? NSNumber)?.doubleValue ?? 0 }
 
-func windows() -> [Win] {
-    guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
+func windows(_ opts: CGWindowListOption) -> [Win] {
+    guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return [] }
     return list.map { d in
         var r = CGRect.zero
         if let b = d["kCGWindowBounds"] as? [String: Any] {
@@ -56,10 +56,14 @@ while Date() < end {
     let pids = Set(apps.map { Int($0.processIdentifier) })
     let hidden = apps.contains { $0.isHidden }
     let active = apps.contains { $0.isActive }
-    let all = windows()   // front to back for onscreen windows
+    // .optionAll lists every window but its order is not the stacking order (CI showed an opaque cover window
+    // in front of the app, yet listed behind it), so the stacking comes from .optionOnScreenOnly, front to back.
+    let all = windows([.optionAll])
+    let front = windows([.optionOnScreenOnly])
     let epoch = String(format: "%.3f", Date().timeIntervalSince1970)
-    for (k, w) in all.enumerated() where pids.contains(w.pid) && w.layer == 0 && w.rect.width > 100 && w.rect.height > 100 {
-        let above = all[0..<k]
+    for w in all where pids.contains(w.pid) && w.layer == 0 && w.rect.width > 100 && w.rect.height > 100 {
+        let k = front.firstIndex(where: { $0.number == w.number }) ?? -1   // order: position among onscreen windows, -1 if not onscreen
+        let above = k > 0 ? front[0..<k] : front[0..<0]
         let opaque = w.onscreen ? covered(w, by: above, minAlpha: 0.99) : -1
         let any = w.onscreen ? covered(w, by: above, minAlpha: 0.01) : -1
         print("\(epoch),\(w.pid),\(hidden),\(active),\(w.number),\(w.onscreen),\(w.alpha),\(w.layer),\(Int(w.rect.minX)),\(Int(w.rect.minY)),\(Int(w.rect.width)),\(Int(w.rect.height)),\(k),\(String(format: "%.0f", opaque)),\(String(format: "%.0f", any))")
