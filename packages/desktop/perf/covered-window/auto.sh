@@ -19,7 +19,8 @@ while [ $# -gt 0 ]; do
 done
 
 PIDS=()
-cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; rm -f /tmp/covered-cover.$.bin /tmp/covered-cover.$.log; }
+CV="/tmp/covered-cover.$"
+cleanup() { for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; rm -f $CV.bin $CV.log; }
 trap cleanup EXIT INT TERM
 
 # coverage_min SECONDS: lowest covered_opaque_pct of the app's onscreen windows in the last second; "none" if there is none
@@ -43,11 +44,11 @@ sudo -v   # ask for the password now, before the cover hides the Terminal window
 
 if [ "$COVER" = 1 ]; then
   echo "== 3. starting the cover window"
-  swiftc -O "$HERE/cover.swift" -o /tmp/covered-cover.$.bin   # compiled, so killing it really closes the window
-  /tmp/covered-cover.$.bin > /tmp/covered-cover.$.log 2>&1 &
+  swiftc -O "$HERE/cover.swift" -o $CV.bin   # compiled, so killing it really closes the window
+  $CV.bin > $CV.log 2>&1 &
   PIDS+=($!)
-  for _ in $(seq 1 30); do grep -q 'cover ready' /tmp/covered-cover.$$.log 2>/dev/null && break; sleep 1; done
-  grep -q 'cover ready' /tmp/covered-cover.$$.log || { echo "cover did not start:"; cat /tmp/covered-cover.$$.log; exit 1; }
+  for _ in $(seq 1 30); do grep -q 'cover ready' $CV.log 2>/dev/null && break; sleep 1; done
+  grep -q 'cover ready' $CV.log || { echo "cover did not start:"; cat $CV.log; exit 1; }
   sleep 3
 fi
 
