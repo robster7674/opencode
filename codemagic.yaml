@@ -23,6 +23,16 @@ workflows:
           test -s /tmp/cw/windows.csv
           /bin/bash perf/covered-window/soak.sh --seconds 20 --threshold 0 --need 1 --cooldown 1 --proc Finder --bundle com.apple.finder --out /tmp/soak
           grep -q 'powermetrics ended' /tmp/soak/events.log
+      - name: auto.sh end to end (TextEdit window under the cover window)
+        script: |
+          cd packages/desktop
+          open -a TextEdit; sleep 3
+          osascript -e 'tell application "TextEdit" to make new document' || true
+          sleep 3
+          swift perf/covered-window/front.swift || true
+          /bin/bash perf/covered-window/auto.sh --seconds 25 --threshold 0 --need 1 --cooldown 1 --bundle com.apple.TextEdit --proc TextEdit --out /tmp/auto 2>&1 | tee /tmp/auto.log
+          grep -q 'covered: starting the soak' /tmp/auto.log
+          grep -q 'powermetrics ended' /tmp/auto/events.log
 
   diag-build:
     name: frame-profile diagnostic build (start by hand)
