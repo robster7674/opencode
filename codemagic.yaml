@@ -55,19 +55,11 @@ workflows:
         script: |
           # The Homebrew rustup formula no longer ships rustup-init; rustup's own installer does.
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-      - name: Apply PR 75599 (retain_large_damage) and build the shipped features
+      - name: Build the shipped features (this fork's base already has retain_large_damage on, as PR 75599 does)
         script: |
           . "$HOME/.cargo/env"
           cd packages/desktop
-          python3 - <<'PY'
-          p = 'apps/desktop/src/lib.rs'
-          s = open(p).read()
-          needle = '        .unfocused_fps(UNFOCUSED_FPS)\n'
-          assert s.count(needle) == 1 and 'retain_large_damage' not in s
-          s = s.replace(needle, needle + '        .retain_large_damage(true)\n')
-          open(p, 'w').write(s)
-          PY
-          git diff --stat
+          grep -n retain_large_damage apps/desktop/src/lib.rs
           rustup toolchain install
           cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor
           ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
