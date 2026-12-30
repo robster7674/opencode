@@ -39,6 +39,14 @@ The cover hides the screen: Cmd-Tab to Terminal to read the log (Terminal then s
 Do not click an OpenCode window. The display is kept awake (`caffeinate`) unless `--allow-sleep`; `--no-cover` leaves covering to you.
 The Codemagic job in `codemagic.yaml` runs this against a TextEdit window on a macOS runner.
 
+## Self-test
+
+`perf/covered-window/test.sh [--third-party]` needs no sudo. It starts a probe window that prints its own
+`NSWindow.occlusionState` (what Rune reads), covers it in several ways and checks that AppKit and the logger agree:
+no cover, opaque full-screen cover, cover removed, translucent cover, half cover, a cover just larger than the window, and
+(with `--third-party`) another app's window. All seven pass on a Codemagic M2 runner. The logger counts only windows in
+layers 0 to 19 as covers (not the Dock, menu bar or desktop).
+
 ## Soak mode (catch the intermittent bad state)
 
 A five-minute run usually misses it (it is intermittent). Soak mode watches for hours and captures only when it happens:
