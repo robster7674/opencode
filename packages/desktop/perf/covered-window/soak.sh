@@ -70,6 +70,7 @@ CAFF_PID=$!
 
 # yes when the logger's last few seconds show windows of the app and all are >= 95% covered by opaque windows
 covered_now() {
+  if ! kill -0 "$LOGGER_PID" 2>/dev/null; then echo "no (window logger has exited)"; return; fi
   now=$(date +%s)
   tail -n 60 "$OUT/windows.csv" 2>/dev/null | awk -F, -v now="$now" '
     $1 ~ /^[0-9.]+$/ && $1 >= now - 4 && $2 != 0 && $6 == "true" { n++; if ($14 + 0 < 95) { bad++; why = why " window " $5 " " $14 "%" } }

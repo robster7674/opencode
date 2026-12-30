@@ -45,7 +45,7 @@ func covered(_ w: Win, by above: ArraySlice<Win>, minAlpha: Double) -> Double {
         for j in 0..<ny {
             let p = CGPoint(x: w.rect.minX + (Double(i) + 0.5) / Double(nx) * w.rect.width,
                             y: w.rect.minY + (Double(j) + 0.5) / Double(ny) * w.rect.height)
-            if above.contains(where: { $0.onscreen && $0.alpha >= minAlpha && $0.rect.contains(p) }) { hit += 1 }
+            if above.contains(where: { $0.onscreen && $0.layer >= 0 && $0.layer < 20 && $0.alpha >= minAlpha && $0.rect.contains(p) }) { hit += 1 }
         }
     }
     return 100.0 * Double(hit) / Double(nx * ny)

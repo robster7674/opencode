@@ -52,7 +52,7 @@ with_cover "opaque cover, whole screen" occluded ge95
 check "cover removed again" visible lt95
 with_cover "translucent cover (alpha 0.5), whole screen" visible lt95 --alpha 0.5
 with_cover "opaque cover over the left half only" visible lt95 --rect 0,0,300,2000
-with_cover "opaque cover exactly the window's size" occluded ge95 --rect 150,150,300,230
+with_cover "opaque cover just larger than the window (titlebar included)" occluded ge95 --rect 140,110,320,260
 
 if [ "$THIRD" = 1 ]; then
   open -a TextEdit; sleep 5   # TextEdit's own window (79,55 603x505 on the CI display) now sits above the probe
