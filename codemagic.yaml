@@ -23,6 +23,10 @@ workflows:
           test -s /tmp/cw/windows.csv
           /bin/bash perf/covered-window/soak.sh --seconds 20 --threshold 0 --need 1 --cooldown 1 --proc Finder --bundle com.apple.finder --out /tmp/soak
           grep -q 'powermetrics ended' /tmp/soak/events.log
+      - name: test.sh - AppKit occlusionState vs the logger, five ways of covering a window
+        script: |
+          cd packages/desktop
+          /bin/bash perf/covered-window/test.sh --third-party
       - name: auto.sh end to end (TextEdit window under the cover window)
         script: |
           cd packages/desktop
