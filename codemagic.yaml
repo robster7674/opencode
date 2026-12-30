@@ -41,8 +41,8 @@ workflows:
       - /tmp/auto.tgz
       - /tmp/auto/*
 
-  diag-build:
-    name: frame-profile diagnostic build (start by hand)
+  pr75599-build:
+    name: build with PR 75599 (retain_large_damage) for testers (start by hand)
     instance_type: mac_mini_m2
     max_build_duration: 120
     cache:
@@ -55,36 +55,33 @@ workflows:
         script: |
           # The Homebrew rustup formula no longer ships rustup-init; rustup's own installer does.
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-      - name: Build with the shipped features plus frame-profile
+      - name: Apply PR 75599 (retain_large_damage) and build the shipped features
         script: |
           . "$HOME/.cargo/env"
           cd packages/desktop
+          python3 - <<'PY'
+          p = 'apps/desktop/src/lib.rs'
+          s = open(p).read()
+          needle = '        .unfocused_fps(UNFOCUSED_FPS)\n'
+          assert s.count(needle) == 1 and 'retain_large_damage' not in s
+          s = s.replace(needle, needle + '        .retain_large_damage(true)\n')
+          open(p, 'w').write(s)
+          PY
+          git diff --stat
           rustup toolchain install
-          cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor,frame-profile
+          cargo build --profile release-quick --locked -p opencode-desktop --no-default-features --features embed-plugins,knobs,office,perf-monitor
           ls -l target/release-quick/opencode-desktop && file target/release-quick/opencode-desktop
-      - name: Install as OpenCode Diag.app (ad hoc signed, not launched) and zip it
+      - name: Install as OpenCode PR75599.app (ad hoc signed, not launched) and zip it
         script: |
           set -e
           . "$HOME/.cargo/env"   # scripts/mac-app finds Rune's script through cargo metadata
           cd packages/desktop/apps/desktop
-          ../../scripts/mac-app --name "OpenCode Diag" --id ai.opencode.desktop.diag --exe opencode-desktop \
+          ../../scripts/mac-app --name "OpenCode PR75599" --id ai.opencode.desktop.pr75599 --exe opencode-desktop \
             --bin ../../target/release-quick/opencode-desktop --icon assets/icon-dev/icon.icns --only-relaunch --no-rune-ready
           mkdir -p "$CM_BUILD_DIR/out"
-          codesign -dv "$HOME/Applications/OpenCode Diag.app" 2>&1 | head -5
-          lipo -archs "$HOME/Applications/OpenCode Diag.app/Contents/MacOS/opencode-desktop"
-          ditto -c -k --keepParent "$HOME/Applications/OpenCode Diag.app" "$CM_BUILD_DIR/out/OpenCode-Diag-arm64.zip"
+          codesign -dv "$HOME/Applications/OpenCode PR75599.app" 2>&1 | head -5
+          lipo -archs "$HOME/Applications/OpenCode PR75599.app/Contents/MacOS/opencode-desktop"
+          ditto -c -k --keepParent "$HOME/Applications/OpenCode PR75599.app" "$CM_BUILD_DIR/out/OpenCode-PR75599-arm64.zip"
           ls -l "$CM_BUILD_DIR/out"
-      - name: Smoke run with RUNE_FRAME_LOG (may not get a display or server)
-        ignore_failure: true
-        script: |
-          RUNE_FRAME_LOG="$CM_BUILD_DIR/out/rune-frames.jsonl" "$HOME/Applications/OpenCode Diag.app/Contents/MacOS/opencode-desktop" > "$CM_BUILD_DIR/out/smoke.log" 2>&1 &
-          PID=$!
-          sleep 40
-          kill "$PID" 2>/dev/null || true
-          tail -15 "$CM_BUILD_DIR/out/smoke.log"
-          wc -l "$CM_BUILD_DIR/out/rune-frames.jsonl"
-          head -c 800 "$CM_BUILD_DIR/out/rune-frames.jsonl"
     artifacts:
-      - out/OpenCode-Diag-arm64.zip
-      - out/rune-frames.jsonl
-      - out/smoke.log
+      - out/OpenCode-PR75599-arm64.zip
