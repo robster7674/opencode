@@ -33,6 +33,9 @@ workflows:
           /bin/bash perf/covered-window/auto.sh --seconds 25 --threshold 0 --need 1 --cooldown 1 --bundle com.apple.TextEdit --proc TextEdit --out /tmp/auto 2>&1 | tee /tmp/auto.log
           grep -q 'covered: starting the soak' /tmp/auto.log
           grep -q 'powermetrics ended' /tmp/auto/events.log
+    artifacts:
+      - /tmp/auto.tgz
+      - /tmp/auto/*
 
   diag-build:
     name: frame-profile diagnostic build (start by hand)

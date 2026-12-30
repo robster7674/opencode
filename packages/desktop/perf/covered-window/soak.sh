@@ -116,7 +116,7 @@ while IFS= read -r line; do
             if covered_yes; then
               if [ "$CAPS" -lt "$MAXCAP" ]; then capture; else ev "busy and covered (capture limit $MAXCAP reached), gpu=$GPU"; LASTCAP=$now; fi
             else
-              ev "busy but not (fully) covered, gpu=$GPU: not captured"; LASTCAP=$now
+              ev "busy but not covered, gpu=$GPU: not captured; $(covered_now)"; LASTCAP=$now
             fi
           fi
         fi
