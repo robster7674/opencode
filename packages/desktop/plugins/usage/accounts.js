@@ -17,7 +17,9 @@ function amount(I18n, a) {
     };
 }
 
-function meters(I18n, accounts) {
+// `mode` is the user's choice: "providers" (headings only), "models" (headings and model rows) or "off".
+function meters(I18n, accounts, mode) {
+    if (mode === "off") return [];
     const best = new Map();
     for (const account of accounts) {
         for (const limit of account.limits) {
@@ -33,6 +35,7 @@ function meters(I18n, accounts) {
                     label: `${limit.name} · ${value.label}`,
                     critical: limit.limited,
                     percent: value.percent,
+                    rows: mode === "models",
                 });
             }
         }

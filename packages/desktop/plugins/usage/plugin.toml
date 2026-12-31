@@ -5,3 +5,13 @@ version = "1.0.0"
 contract = "1.5"
 description = "View your OpenCode Go allowance and Console budgets"
 entry = "init.js"
+
+# How provider usage shows in the model picker: "providers" (default), "models" or "off".
+[[stores]]
+name = "meters"
+
+[[settings_search]]
+id = "settings-usage-meters"
+page = "general"
+title = "Usage meters"
+description = "Show how much of each provider's allowance is used in the model picker"

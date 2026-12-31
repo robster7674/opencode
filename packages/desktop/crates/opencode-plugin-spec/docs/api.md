@@ -3513,6 +3513,7 @@ An account usage meter in a provider's model picker header.
 | `label` | `string` | Short text describing the tightest limit. |
 | `percent` | `number` | Percentage of the allowance used (0..100). |
 | `critical` | `boolean \| undefined` | Whether the provider is limiting requests. |
+| `rows` | `boolean \| undefined` | Also show the percentage on each of the provider's model rows, not only its heading. |
 
 ### GoUsageWindow
 

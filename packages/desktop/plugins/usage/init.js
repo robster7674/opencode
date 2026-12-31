@@ -31,8 +31,17 @@ module.exports = plugin.defineWindow((ctx) => {
     const Commands = ctx.GetService("Commands");
     const System = ctx.GetService("System");
     const Theme = ctx.GetService("Theme");
+    const Store = ctx.GetService("Store");
 
     const changed = ctx.CreateSignal();
+    // How usage meters show in the model picker (Settings > General > Usage): provider headings
+    // only (default), headings and model rows, or not at all.
+    const meterMode = Store.Value("meters", { mode: "providers" });
+    const METER_MODES = ["providers", "models", "off"];
+    function getMeterMode() {
+        const value = meterMode.Get();
+        return value != null && METER_MODES.includes(value.mode) ? value.mode : "providers";
+    }
     const state = {
         cache: {},
         syncedKeys: {},
@@ -76,6 +85,7 @@ module.exports = plugin.defineWindow((ctx) => {
             reloadOpenDialog,
             ensureLimitsForActiveModel,
             getLimits,
+            getMeterMode,
         }));
     }
 
@@ -327,6 +337,34 @@ module.exports = plugin.defineWindow((ctx) => {
     Server.OnEvent("integration.updated").Connect(onAccountChanged);
     Server.OnEvent("session.execution.succeeded").Connect((event) => {
         getSync().onSessionSucceeded(event);
+    });
+    // A changed choice republishes the meters at once, even when nothing else changed.
+    meterMode.Changed.Connect(() => {
+        state.lastPublished = null;
+        publishBadges();
+        changed.Fire();
+    });
+    ctx.AddSettingsPage({
+        id: "usage",
+        page: "general",
+        title: I18n.T("rune.usage.settings.title"),
+        entries: [
+            {
+                id: "settings-usage-meters",
+                title: I18n.T("rune.usage.meters.title"),
+                description: I18n.T("rune.usage.meters.description"),
+            },
+        ],
+        render(v) {
+            const mode = getMeterMode();
+            return v.Memo("usage-settings", `${mode}:${I18n.Locale().id}`, () =>
+                getView().settings(I18n, mode, (next) => {
+                    if (METER_MODES.includes(next) && next !== getMeterMode()) {
+                        meterMode.Set({ mode: next });
+                    }
+                })
+            );
+        },
     });
     ensureLimitsForActiveModel();
 

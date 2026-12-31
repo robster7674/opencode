@@ -8142,6 +8142,8 @@ interface ProviderMeter {
     percent: number;
     /** Whether the provider is limiting requests. */
     critical?: boolean;
+    /** Also show the percentage on each of the provider's model rows, not only its heading. */
+    rows?: boolean;
 }
 
 /** One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`). */

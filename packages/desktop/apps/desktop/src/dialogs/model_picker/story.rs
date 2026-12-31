@@ -24,7 +24,7 @@ const KEYS: &[Trigger] = &[
 ];
 
 const VARIANTS: &[(&str, usize)] = &[
-    ("List", 0), ("Usage", 8), ("Efforts", 1), ("Favorite", 2), ("Keyboard budget", 3), ("Manage", 4),
+    ("List", 0), ("Usage", 8), ("Usage, providers only", 9), ("Efforts", 1), ("Favorite", 2), ("Keyboard budget", 3), ("Manage", 4),
     ("Starred", 5), ("Starred, searched", 6), ("Starred, ⌘F searching", 7),
 ];
 
@@ -63,7 +63,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
             model("nimbus-3-mini", "acme", "Nimbus 3 Mini"),
         ]);
     }
-    if variant == 8 && let Some(list) = models.as_array_mut() {
+    if (8..=9).contains(&variant) && let Some(list) = models.as_array_mut() {
         list.extend([
             model("glm-5.3-flash", "ollama-cloud", "GLM 5.3 Flash"),
             model("kimi-k3", "ollama-cloud", "Kimi K3"),
@@ -104,14 +104,18 @@ fn open(s: &mut App, _: &mut Play<App>) {
             badges.insert(id.to_owned(), (label.clone(), false, Some(72.0)));
         }
         s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges { models: badges, ..Default::default() });
-    } else if variant == 8 {
-        let meters = [
+    } else if (8..=9).contains(&variant) {
+        let meters: std::collections::HashMap<String, (String, bool, f64)> = [
             ("openai".into(), ("Weekly · 28% used".into(), false, 28.0)),
             ("github-copilot".into(), ("185 requests left".into(), false, 38.0)),
             ("opencode".into(), ("Monthly credits · 59% used".into(), false, 59.0)),
             ("ollama-cloud".into(), ("Monthly credits · $35.21 of $60.00".into(), false, 58.7)),
         ].into();
-        s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges { meters, ..Default::default() });
+        s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges {
+            rows: if variant == 8 { meters.keys().cloned().collect() } else { Default::default() },
+            meters,
+            ..Default::default()
+        });
     } else {
         s.plugins.clear_model_badges("story", None);
     }

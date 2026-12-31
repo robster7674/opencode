@@ -489,6 +489,34 @@ function fallbackNode(I18n, dir, load, onRetry, onSignIn) {
     return ui.row({ key: "usage-state", w: "full", minH: 120, px: 16, pb: 16, center: true }, [inner]);
 }
 
+// Settings > General > Usage: where the model picker shows provider usage.
+view.settings = function (I18n, mode, onChange) {
+    const options = ["providers", "models", "off"].map((value) => ({
+        value,
+        label: I18n.T(`rune.usage.meters.${value}`),
+    }));
+    return ui.settingsList({ key: "settings-usage", title: I18n.T("rune.usage.settings.title") }, [
+        ui.settingsRow(
+            {
+                id: "settings-usage-meters",
+                title: I18n.T("rune.usage.meters.title"),
+                description: I18n.T("rune.usage.meters.description"),
+            },
+            ui.select({
+                key: "usage-meters-select",
+                label: I18n.T("rune.usage.meters.title"),
+                value: mode,
+                options,
+                onChange: (event) => {
+                    if (event != null && typeof event === "object" && typeof event.value === "string") {
+                        onChange(event.value);
+                    }
+                },
+            })
+        ),
+    ]);
+};
+
 view.render = function (I18n, load, model, credits, nowMs, callbacks) {
     const dir = I18n.Direction();
     let body;

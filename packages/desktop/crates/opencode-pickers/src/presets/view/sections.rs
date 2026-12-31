@@ -265,7 +265,7 @@ pub(super) fn list_section<S: PickerHost>(
             if !numbers {
                 data.number = None;
             }
-            data.usage = s.provider_meter(data.r.model.provider());
+            data.usage = s.row_meter(data.r.model.provider());
             memo_preset_row::<S>(p, pk, data)
         },
         // Provider headings have room for the window name; preset rows keep a percentage.

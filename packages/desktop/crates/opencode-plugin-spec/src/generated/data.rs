@@ -238,8 +238,10 @@ pub struct ProviderMeter {
     pub percent: f64,
     /// Whether the provider is limiting requests.
     pub critical: Option<bool>,
+    /// Also show the percentage on each of the provider's model rows, not only its heading.
+    pub rows: Option<bool>,
 }
-impl_record!(ProviderMeter, ["providerId", "label", "percent", "critical"], [], []);
+impl_record!(ProviderMeter, ["providerId", "label", "percent", "critical", "rows"], [], []);
 
 /// One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

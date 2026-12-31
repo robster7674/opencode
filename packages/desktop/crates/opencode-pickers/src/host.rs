@@ -183,6 +183,8 @@ pub trait PickerHost: Sized + 'static {
     fn model_budget(&self, _key: &str) -> Option<(String, bool)> { None }
     /// The provider's most restrictive account-wide limit: label, blocked state and percent used.
     fn provider_meter(&self, _provider: &str) -> Option<(&str, bool, f64)> { None }
+    /// The same meter for the provider's model rows, when the user wants a percentage on each row too.
+    fn row_meter(&self, _provider: &str) -> Option<(&str, bool, f64)> { None }
     /// Remaining budget in US dollars for `key` (`provider:id`), for the composer model trigger badge (`opencode#66845`).
     fn model_budget_left(&self, _key: &str) -> Option<f64> { None }
     /// OpenCode workspace header data (active sign-in accounts, Go badge, Go usage meter) for the

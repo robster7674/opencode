@@ -1532,7 +1532,8 @@
       { "name": "providerId", "type": "string", "doc": "The provider id." },
       { "name": "label", "type": "string", "doc": "Short text describing the tightest limit." },
       { "name": "percent", "type": "number", "doc": "Percentage of the allowance used (0..100)." },
-      { "name": "critical", "type": "boolean?", "doc": "Whether the provider is limiting requests." }
+      { "name": "critical", "type": "boolean?", "doc": "Whether the provider is limiting requests." },
+      { "name": "rows", "type": "boolean?", "doc": "Also show the percentage on each of the provider's model rows, not only its heading." }
     ] },
     { "name": "GoUsageWindow", "kind": "record", "rust": true, "doc": "One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`).", "fields": [
       { "name": "percent", "type": "number", "doc": "Percentage of the window used (0..100)." },

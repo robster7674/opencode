@@ -23,6 +23,7 @@ function create(deps) {
         reloadOpenDialog,
         ensureLimitsForActiveModel,
         getLimits,
+        getMeterMode,
     } = deps;
 
     function computeWorkspaceSig(models) {
@@ -118,7 +119,7 @@ function create(deps) {
             }
             state.servedProviders = { server, epoch: state.catalogEpoch, set: servedSet, any: anyServed };
         }
-        const meters = require("./accounts.js").meters(I18n, info.accounts || []);
+        const meters = require("./accounts.js").meters(I18n, info.accounts || [], getMeterMode());
         if (badges.length > 0 || meters.length > 0 || state.badgesPublished) {
             state.badgesPublished = badges.length > 0 || meters.length > 0;
             Models.SetBadges(badges, meters);
