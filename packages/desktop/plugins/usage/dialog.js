@@ -87,21 +87,21 @@ function create(deps) {
         });
 
         task.spawn(async () => {
-            // Pass explicit timeout to bypass `get_text_ready`'s 503 retry loop and fail fast on
+            // An explicit timeout bypasses `get_text_ready`'s 503 retry loop and fails fast on
             // declared `503 ServiceUnavailableError` (`packages/app/src/usage/dialog.tsx:93-106`).
-            const path = `/api/experimental/usage/limits?location%5Bdirectory%5D=${Server.EncodeUri(directory)}`;
-            const res = await Server.RequestAsync("GET", path, null, { timeout: machine.TIMEOUT_S });
+            const result = await require("./accounts.js").readUsage(Server, directory, true, machine.TIMEOUT_S);
             if (gen !== state.invalidationGen) {
                 return;
             }
-            const limits = res.ok ? getLimits() : null;
-            const parsed = limits != null ? limits.parseInfo(res.json) : null;
+            // `result` with a null `info` means signed out of Console and no provider reported usage.
+            const signedOut = result != null && result.info == null;
+            const parsed = result?.info ?? null;
             if (parsed != null) {
                 state.resolvedAny = true;
                 state.workspaceSig = sigAtFetch;
                 state.cache[key] = parsed;
                 publishBadges();
-            } else if (limits != null && limits.isSignedOutResponse(res)) {
+            } else if (signedOut) {
                 state.resolvedAny = true;
                 delete state.cache[key];
                 publishBadges();
@@ -111,7 +111,7 @@ function create(deps) {
                 return;
             }
             let event;
-            if (limits != null && limits.isSignedOutResponse(res)) {
+            if (signedOut) {
                 event = { type: "loaded", attempt, info: null };
             } else if (parsed != null) {
                 event = { type: "loaded", attempt, info: parsed };
@@ -217,7 +217,7 @@ function create(deps) {
         const credits = data.credits === true;
         const kind = data.load;
         if (kind === "ready") {
-            const info = getLimits().parseInfo(data.info);
+            const info = data.accounts ? { accounts: data.accounts, budgets: [], go: null } : getLimits().parseInfo(data.info);
             if (info != null) {
                 return [{ status: "ready", info }, model, credits];
             }
@@ -277,7 +277,7 @@ function create(deps) {
 
         const usageUrl =
             load.status === "ready" || load.status === "refreshing"
-                ? load.info.workspace.usageUrl
+                ? load.info.workspace?.usageUrl ?? ""
                 : "";
 
         return v.Memo("usage-dialog-body", memoVersion, () => {

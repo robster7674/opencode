@@ -226,6 +226,23 @@ pub struct ModelBadge {
 }
 impl_record!(ModelBadge, ["providerId", "modelId", "label", "critical", "left"], [], []);
 
+/// An account usage meter in a provider's model picker header.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMeter {
+    /// The provider id.
+    pub provider_id: String,
+    /// Short text describing the tightest limit.
+    pub label: String,
+    /// Percentage of the allowance used (0..100).
+    pub percent: f64,
+    /// Whether the provider is limiting requests.
+    pub critical: Option<bool>,
+    /// Also show the percentage on each of the provider's model rows, not only its heading.
+    pub rows: Option<bool>,
+}
+impl_record!(ProviderMeter, ["providerId", "label", "percent", "critical", "rows"], [], []);
+
 /// One OpenCode Go allowance window (`rolling`, `weekly`, or `monthly`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1115,16 +1132,3 @@ pub struct VideoState {
     pub error: Option<String>,
 }
 impl_record!(VideoState, ["status", "playing", "muted", "loop", "volume", "rate", "time", "duration", "width", "height", "error"], [], []);
-
-/// A snapshot of the current clip from `Audio.Position`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioPosition {
-    /// Playback position in seconds.
-    pub time: f64,
-    /// Clip length in seconds, or 0 until known.
-    pub duration: f64,
-    /// Playback speed multiplier, including while paused.
-    pub rate: f64,
-}
-impl_record!(AudioPosition, ["time", "duration", "rate"], [], []);

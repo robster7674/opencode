@@ -694,7 +694,27 @@ pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> Js
                 map.insert(format!("{provider}:{model}"), (label, critical, left));
             }
         }
-        cx::ask(&v.half.id, cx::Request::SetModelBadges { vm: v.vm.get(), badges: map });
+        const KEY_PERCENT: Key = Key::new("percent");
+        let input = arg_val(args, 1);
+        const KEY_ROWS: Key = Key::new("rows");
+        let mut meters = std::collections::HashMap::new();
+        let mut rows = std::collections::HashSet::new();
+        for i in 0..ctx.array_len(input).unwrap_or_default().min(256) {
+            let item = ctx.array_get(input, i).unwrap_or(Val::UNDEFINED);
+            let Some(percent) = ctx.obj_get_f64(item, KEY_PERCENT).filter(|n| n.is_finite()) else { continue };
+            let provider = req_str(ctx, item, KEY_PROV, "providerId")?;
+            let label = req_str(ctx, item, KEY_LBL, "label")?;
+            let critical = ctx.obj_get(item, KEY_CRIT).and_then(Val::as_bool).unwrap_or(false);
+            let on_rows = ctx.obj_get(item, KEY_ROWS).and_then(Val::as_bool).unwrap_or(false);
+            if provider.len() <= 256 && label.len() <= 512 {
+                if on_rows {
+                    rows.insert(provider.clone());
+                }
+                meters.insert(provider, (label, critical, percent.clamp(0.0, 100.0)));
+            }
+        }
+        let badges = crate::plugin_host::ModelBadges { models: map, meters, rows };
+        cx::ask(&v.half.id, cx::Request::SetModelBadges { vm: v.vm.get(), badges });
         Ok(Val::UNDEFINED)
     });
     // Handwritten opt-out (`rust: false`): floors fractional `resetsAt` floats, checks window half
