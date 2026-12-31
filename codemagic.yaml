@@ -27,6 +27,14 @@ workflows:
         script: |
           cd packages/desktop
           /bin/bash perf/covered-window/test.sh --third-party
+      - name: trigger.sh (hide and cover actions only)
+        script: |
+          cd packages/desktop
+          open -a TextEdit; sleep 3
+          osascript -e 'tell application "TextEdit" to make new document' || true
+          sleep 3
+          /bin/bash perf/covered-window/trigger.sh --bundle com.apple.TextEdit --proc TextEdit --measure 5 --only hide 2>&1 | tee /tmp/trigger.log
+          grep -q 'after hide' /tmp/trigger.log
       - name: auto.sh end to end (TextEdit window under the cover window)
         script: |
           cd packages/desktop
