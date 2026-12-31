@@ -35,6 +35,12 @@ workflows:
           sleep 3
           /bin/bash perf/covered-window/trigger.sh --bundle com.apple.TextEdit --proc TextEdit --measure 5 --only hide 2>&1 | tee /tmp/trigger.log
           grep -q 'after hide' /tmp/trigger.log
+      - name: trigger.sh all four actions (display sleep may not work on a runner)
+        ignore_failure: true
+        script: |
+          cd packages/desktop
+          /bin/bash perf/covered-window/trigger.sh --bundle com.apple.TextEdit --proc TextEdit --measure 5 2>&1 | tee /tmp/trigger-all.log
+          grep -c 'after ' /tmp/trigger-all.log
       - name: auto.sh end to end (TextEdit window under the cover window)
         script: |
           cd packages/desktop
