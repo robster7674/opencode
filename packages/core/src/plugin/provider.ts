@@ -28,6 +28,7 @@ import { OllamaPlugin } from "./provider/ollama.js"
 import { PersistentPlugin } from "./persistent.js"
 import { OpenAIPlugin } from "./provider/openai.js"
 import { OpenAIContextCapsPlugin } from "./provider/openai-context-caps.js"
+import { OllamaCloudUsagePlugin } from "./provider/ollama-cloud.js"
 import { OpenRouterPlugin } from "./provider/openrouter.js"
 import { SnowflakeCortexPlugin } from "./provider/snowflake-cortex.js"
 import { OpencodePlugin } from "./provider/opencode.js"
@@ -61,6 +62,7 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
   NeonPlugin,
   NvidiaPlugin,
   OllamaPlugin,
+  OllamaCloudUsagePlugin,
   OpencodePlugin,
   SnowflakeCortexPlugin,
   OpenAIPlugin,
