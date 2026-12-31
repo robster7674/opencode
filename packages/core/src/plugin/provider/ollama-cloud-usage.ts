@@ -94,7 +94,7 @@ export function accounts(info: Balance, checkedAt: number): UsageAccounts.Accoun
       providers: [providerID],
       name: "Ollama Cloud",
       url: "https://ollama.com/settings",
-      ...(purchased !== undefined ? { balance: Money.USD.make(purchased) } : {}),
+      ...(prepaid ? { balance: Money.USD.make(purchased) } : {}),
       checkedAt,
       limits,
     },

@@ -75,4 +75,23 @@ describe("Ollama Cloud usage", () => {
     expect(account.limits[0].limited).toBe(true)
     expect(OllamaCloudUsage.accounts({}, now)).toEqual([])
   })
+
+  test("reads a real Pro-plan response: credits only, no purchased balance reported", () => {
+    // Captured from GET https://ollama.com/api/balance on a monthly plan.
+    const [account] = OllamaCloudUsage.accounts(
+      {
+        included: {
+          balance_usd: 24.78554,
+          allowance_usd: 60,
+          period: { from: "2026-12-20T06:33:01Z", until: "2027-01-20T06:33:01Z" },
+        },
+        purchased: { balance_usd: 0 },
+      },
+      now,
+    )
+    expect(account.balance).toBeUndefined()
+    expect(account.limits).toMatchObject([
+      { amount: { kind: "money", limit: 60 }, limited: false, resetsAt: Date.parse("2027-01-20T06:33:01Z") },
+    ])
+  })
 })
