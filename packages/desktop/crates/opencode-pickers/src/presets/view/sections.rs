@@ -29,6 +29,7 @@ fn list_section_inner(
     current: Option<&Preset>,
     max_h: f32,
     render_row: &dyn Fn(PresetRowData<'_>) -> El,
+    heading_meter: &dyn Fn(&str, &str) -> Option<El>,
 ) -> El {
     let (_, speed_rest) = speed_query(query);
     let highlight_q = if speed_rest.is_empty() {
@@ -107,6 +108,10 @@ fn list_section_inner(
                     } else {
                         heading_row.fill(p.layer1)
                     };
+                    let meter = match heading {
+                        Heading::Account(id) => heading_meter(id, label),
+                        _ => None,
+                    };
                     let mut group = col().key(heading_key(*heading)).role("group").label(label.clone()).w_full().child(
                         heading_row
                             .w_full()
@@ -114,6 +119,7 @@ fn list_section_inner(
                             .px(8.0)
                             .pb(7.0)
                             .items_end()
+                            .gap(6.0)
                             .child(
                                 text(label.clone())
                                     .font(HEADING)
@@ -123,7 +129,8 @@ fn list_section_inner(
                                     .truncate_fade()
                                     .shrink()
                                     .min_w(0.0),
-                            ),
+                            )
+                            .children(meter),
                     );
                     y += h;
                     let mut skipped = None;
@@ -261,6 +268,8 @@ pub(super) fn list_section<S: PickerHost>(
             data.usage = s.provider_meter(data.r.model.provider());
             memo_preset_row::<S>(p, pk, data)
         },
+        // Provider headings have room for the window name; preset rows keep a percentage.
+        &|id, label| s.provider_meter(id).map(|value| crate::dialog::usage_meter::<S>(p, label, value, false)),
     );
     list.on_wheel(|s: &mut S, _, tx: &mut Tx| {
         crate::presets::details::wheeled(s, tx);

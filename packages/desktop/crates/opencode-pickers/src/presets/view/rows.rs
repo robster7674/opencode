@@ -108,11 +108,14 @@ fn preset_row_hash(
     (mark, h.finish())
 }
 
+/// Builds a provider's usage meter for a model name from the host's label, blocked state and percent used.
+type UsageMeter<'a> = dyn Fn(&str, (&str, bool, f64)) -> El + 'a;
+
 struct PresetRowHooks<'a> {
     wire_star: &'a dyn Fn(El, String) -> El,
     wire_grip: &'a dyn Fn(El, usize) -> El,
     wire_row: &'a dyn Fn(El, String) -> El,
-    usage_meter: &'a dyn Fn(&str, (&str, bool, f64)) -> El,
+    usage_meter: &'a UsageMeter<'a>,
 }
 
 #[inline(never)]

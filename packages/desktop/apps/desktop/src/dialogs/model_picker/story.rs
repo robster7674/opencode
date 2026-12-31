@@ -24,7 +24,7 @@ const KEYS: &[Trigger] = &[
 ];
 
 const VARIANTS: &[(&str, usize)] = &[
-    ("List", 0), ("Efforts", 1), ("Favorite", 2), ("Keyboard budget", 3), ("Manage", 4),
+    ("List", 0), ("Usage", 8), ("Efforts", 1), ("Favorite", 2), ("Keyboard budget", 3), ("Manage", 4),
     ("Starred", 5), ("Starred, searched", 6), ("Starred, ⌘F searching", 7),
 ];
 
@@ -43,7 +43,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
     let model = |id: &str, provider: &str, name: &str| serde_json::json!({"id": id, "providerID": provider, "name": name, "variants": efforts, "cost": [{"input": 3.0}]});
     let free = |id: &str, provider: &str, name: &str| serde_json::json!({"id": id, "providerID": provider, "name": name, "variants": efforts, "cost": [{"input": 0.0}]});
     let variant = *s.fixture_run.variant;
-    let starred = variant >= 5;
+    let starred = (5..=7).contains(&variant);
     let mut models = serde_json::json!([
         model("claude-opus-4-1", "opencode", "Claude Opus 4.1"),
         model("claude-sonnet-4-5", "opencode", "Claude Sonnet 4.5"),
@@ -63,6 +63,13 @@ fn open(s: &mut App, _: &mut Play<App>) {
             model("nimbus-3-mini", "acme", "Nimbus 3 Mini"),
         ]);
     }
+    if variant == 8 && let Some(list) = models.as_array_mut() {
+        list.extend([
+            model("glm-5.3-flash", "ollama-cloud", "GLM 5.3 Flash"),
+            model("kimi-k3", "ollama-cloud", "Kimi K3"),
+            model("gpt-oss-120b", "ollama-cloud", "GPT-OSS 120B"),
+        ]);
+    }
     s.composer_ext.pickers.load_live(&models, &serde_json::json!([{"id": "build"}]));
     // What the group headers say: `/api/provider`'s names, not the ids `/api/model` gives.
     s.composer_ext.pickers.load_providers(&serde_json::json!([
@@ -73,6 +80,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         { "id": "console-moonshot-ai", "name": "Anomaly / Moonshot AI" },
         { "id": "console-google", "name": "Anomaly / Google" },
         { "id": "xai", "name": "xAI" },
+        { "id": "ollama-cloud", "name": "Ollama Cloud" },
         { "id": "acme", "name": "Acme" },
         { "id": "console-acme", "name": "Anomaly / Acme" },
     ]));
@@ -96,6 +104,14 @@ fn open(s: &mut App, _: &mut Play<App>) {
             badges.insert(id.to_owned(), (label.clone(), false, Some(72.0)));
         }
         s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges { models: badges, ..Default::default() });
+    } else if variant == 8 {
+        let meters = [
+            ("openai".into(), ("Weekly · 28% used".into(), false, 28.0)),
+            ("github-copilot".into(), ("185 requests left".into(), false, 38.0)),
+            ("opencode".into(), ("Monthly credits · 59% used".into(), false, 59.0)),
+            ("ollama-cloud".into(), ("Monthly credits · $35.21 of $60.00".into(), false, 58.7)),
+        ].into();
+        s.plugins.set_model_badges("story", 0, crate::plugin_host::ModelBadges { meters, ..Default::default() });
     } else {
         s.plugins.clear_model_badges("story", None);
     }
@@ -111,7 +127,7 @@ fn open(s: &mut App, _: &mut Play<App>) {
         s.close_picker(false);
         s.composer_ext.pickers.open_manage();
     }
-    if variant >= 6 {
+    if (6..=7).contains(&variant) {
         *s.composer_ext.pickers.search = rune::TextEdit::new("nimbus");
         s.composer_ext.pickers.search.focused = true;
         s.composer_ext.pickers.query_changed();
