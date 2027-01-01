@@ -60,7 +60,8 @@ for three 2 s samples in a row while every window is at least 95% covered, it re
 (`capture-N.trace`), a `sample` of the process, and the power assertions, wake history and window rows (`capture-N-state.txt`),
 then waits 15 minutes (`--cooldown`) and stops capturing after four (`--max-captures`, traces are about 150 MB). `events.log`
 has every decision plus a heartbeat every 10 minutes. At the end it writes `~/covered-soak-<time>.tgz` without traces; share the
-`capture-N.trace` folder separately if asked. Tune with `--threshold`, `--need`, `--proc`.
+`capture-N.trace` folder separately if asked. Tune with `--threshold`, `--need`, `--proc`. GPU time is the larger of the process row and the app's coalition row
+(`powermetrics` can attribute it to the coalition only, so the process row alone can read 0 during a busy period).
 
 ## What it can and cannot tell you
 

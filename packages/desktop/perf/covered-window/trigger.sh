@@ -26,10 +26,10 @@ sudo -v || exit 1
 start_cover() { "$T/cover" > "$T/cover.log" 2>&1 & CP=$!; PIDS+=("$CP"); for _ in $(seq 1 15); do grep -q 'cover ready' "$T/cover.log" && break; sleep 1; done; sleep 3; }
 stop_cover() { kill "$CP" 2>/dev/null || true; wait "$CP" 2>/dev/null || true; }
 cov() { "$T/covered_log" --bundle "$BUNDLE" --seconds 2 --interval 1 | awk -F, 'NR > 1 && $6 == "true" { if (m == "" || $14 + 0 < m) m = $14 + 0 } END { print (m == "" ? "no onscreen window" : m "% covered") }'; }
-# mean GPU ms/s of the app over M one-second samples (a sample with no row counts as 0)
+# mean GPU ms/s of the app over M one-second samples: per sample the larger of its process row and its coalition row (no row counts as 0)
 gpu() {
   sudo powermetrics -i 1000 -n "$M" --samplers tasks --show-process-gpu 2>/dev/null |
-    awk -v p1="  $PROC " -v p2="  $PFX " '/^\*\*\* Sampled/ { n++ } index($0, p1) == 1 || index($0, p2) == 1 { s += $NF } END { printf "%.1f\n", (n ? s / n : 0) }'
+    awk -v p1="  $PROC " -v p2="  $PFX " -v b="$BUNDLE " 'function flush() { s += (v > 0 ? v : 0); v = 0 } /^\*\*\* Sampled/ { if (n) flush(); n++ } index($0, p1) == 1 || index($0, p2) == 1 || index($0, b) == 1 { if ($NF + 0 > v) v = $NF + 0 } END { if (n) flush(); printf "%.1f\n", (n ? s / n : 0) }'
 }
 measure() { sleep 3; echo "  after $1: GPU $(gpu) ms/s over $M s; $(cov)"; }
 want() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }

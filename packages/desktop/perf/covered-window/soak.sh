@@ -128,9 +128,11 @@ while IFS= read -r line; do
         fi
       fi
       SEEN=1; GPU=0 ;;
-    "  $PROC "*|"  $PFX "*)
+    "  $PROC "*|"  $PFX "*|"$BUNDLE "*)
+      # the indented process row and the coalition row (starts with the bundle id): GPU time can be on either
       ROWS=$((ROWS + 1))
-      GPU=$(echo "$line" | awk '{ print $NF }') ;;
+      V=$(echo "$line" | awk '{ print $NF }')
+      if awk -v v="$V" -v g="$GPU" 'BEGIN { exit !(v + 0 > g + 0) }'; then GPU=$V; fi ;;
   esac
 done
 ev "powermetrics ended"
